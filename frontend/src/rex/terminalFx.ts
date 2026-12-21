@@ -31,6 +31,12 @@ export interface TerminalFx {
   noteUserScroll(): void;
   /** Mark the next forced render as a local-echo repaint so cursor trails stay continuous. */
   noteInlineEcho(): void;
+  /** Snapshot the current canvas before a grid resize so half-erased SIGWINCH frames stay hidden. */
+  holdResizeSnapshot(): void;
+  /** Note PTY output arriving during a resize hold so we wait for the TUI redraw to settle. */
+  noteResizeOutput(): void;
+  /** Immediately clear any active resize snapshot hold (e.g. on user keypress). */
+  releaseResizeHold(): void;
   /** Feed raw output bytes so DEC 2026 synchronized-output hold can be tracked. */
   scanOutput(bytes: Uint8Array): void;
   dispose(): void;
@@ -96,6 +102,9 @@ const TRAIL_LAG_MS = 190;
 const SCROLL_TAU_MS = 55;
 const SCROLL_GATE_MS = 450;
 const SYNC_HOLD_MAX_MS = 64;
+const RESIZE_HOLD_QUIET_MS = 95;
+const RESIZE_HOLD_IDLE_MS = 70;
+const RESIZE_HOLD_MAX_MS = 320;
 const MAX_TRAILS = 6;
 const TRAIL_ALPHA = 0.32;
 const MAX_JUMP_COLS = 60;
@@ -123,7 +132,15 @@ function corners(r: Rect): Array<[number, number]> {
 export function installTerminalFx(term: Terminal, host: HTMLElement, opts: TerminalFxOptions): TerminalFx {
   const renderer = term.renderer as unknown as RendererLike | undefined;
   if (!renderer || typeof renderer.render !== 'function') {
-    return { noteUserScroll() {}, noteInlineEcho() {}, scanOutput() {}, dispose() {} };
+    return {
+      noteUserScroll() {},
+      noteInlineEcho() {},
+      holdResizeSnapshot() {},
+      noteResizeOutput() {},
+      releaseResizeHold() {},
+      scanOutput() {},
+      dispose() {},
+    };
   }
 
   const termCanvas = renderer.getCanvas();
@@ -155,6 +172,14 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
   let holdUntil = 0;
   let sawBsu = false;
   let tail = new Uint8Array(0);
+
+  // --- post-resize snapshot hold (hides TUI SIGWINCH erase -> redraw flash) -----------------
+  let snapCanvas: HTMLCanvasElement | null = null;
+  let snapCtx: CanvasRenderingContext2D | null = null;
+  let resizeHoldActive = false;
+  let resizeHoldStartedAt = 0;
+  let resizeHoldReleaseAt = 0;
+  let resizeHoldTimer: number | null = null;
 
   const enabled = (): boolean => {
     try {
@@ -381,6 +406,23 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     ctx.clearRect(0, 0, overlay.width, overlay.height);
     let active = false;
 
+    // Post-resize snapshot hold: paint the crisp 1:1 pre-resize image over termCanvas
+    // while the remote TUI finishes its SIGWINCH erase -> redraw sequence.
+    if (resizeHoldActive && snapCanvas && snapCanvas.width > 0 && snapCanvas.height > 0) {
+      if (now >= resizeHoldReleaseAt || now - resizeHoldStartedAt >= RESIZE_HOLD_MAX_MS) {
+        resizeHoldActive = false;
+        if (resizeHoldTimer !== null) {
+          clearTimeout(resizeHoldTimer);
+          resizeHoldTimer = null;
+        }
+      } else {
+        ctx.fillStyle = themeBg();
+        ctx.fillRect(0, 0, overlay.width, overlay.height);
+        ctx.drawImage(snapCanvas, 0, 0);
+        return true;
+      }
+    }
+
     // scroll slide
     if (scrollRegion && Math.abs(scrollOff) > 0.4) {
       const dt = Math.min(64, Math.max(1, now - lastTick));
@@ -482,6 +524,77 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     if (active) raf = requestAnimationFrame(tick);
   };
 
+  const clearResizeHoldTimer = () => {
+    if (resizeHoldTimer !== null) {
+      clearTimeout(resizeHoldTimer);
+      resizeHoldTimer = null;
+    }
+  };
+
+  const releaseResizeHold = () => {
+    clearResizeHoldTimer();
+    if (!resizeHoldActive) return;
+    resizeHoldActive = false;
+    if (ctx && !disposed) {
+      syncOverlaySize();
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+    }
+    if (trails.length || inks.length || Math.abs(scrollOff) > 0.4) kick();
+  };
+
+  const scheduleResizeHoldRelease = (now: number) => {
+    clearResizeHoldTimer();
+    if (!resizeHoldActive || disposed) return;
+    const maxAt = resizeHoldStartedAt + RESIZE_HOLD_MAX_MS;
+    const targetAt = Math.min(resizeHoldReleaseAt, maxAt);
+    const delay = Math.max(0, Math.ceil(targetAt - now));
+    resizeHoldTimer = setTimeout(() => {
+      resizeHoldTimer = null;
+      releaseResizeHold();
+    }, delay) as unknown as number;
+  };
+
+  const holdResizeSnapshot = () => {
+    if (disposed || !ctx) return;
+    if (termCanvas.width <= 0 || termCanvas.height <= 0) return;
+    try {
+      if (!snapCanvas) {
+        snapCanvas = document.createElement('canvas');
+        snapCtx = snapCanvas.getContext('2d');
+      }
+      if (!snapCtx) return;
+      if (snapCanvas.width !== termCanvas.width) snapCanvas.width = termCanvas.width;
+      if (snapCanvas.height !== termCanvas.height) snapCanvas.height = termCanvas.height;
+      snapCtx.clearRect(0, 0, snapCanvas.width, snapCanvas.height);
+      snapCtx.drawImage(termCanvas, 0, 0);
+      const now = performance.now();
+      resizeHoldActive = true;
+      resizeHoldStartedAt = now;
+      resizeHoldReleaseAt = now + RESIZE_HOLD_IDLE_MS;
+      // Paint immediately onto the overlay before term.resize() mutates termCanvas.
+      syncOverlaySize();
+      ctx.fillStyle = themeBg();
+      ctx.fillRect(0, 0, overlay.width, overlay.height);
+      ctx.drawImage(snapCanvas, 0, 0);
+      scheduleResizeHoldRelease(now);
+      kick();
+    } catch {
+      resizeHoldActive = false;
+    }
+  };
+
+  const noteResizeOutput = () => {
+    if (!resizeHoldActive || disposed) return;
+    const now = performance.now();
+    const maxAt = resizeHoldStartedAt + RESIZE_HOLD_MAX_MS;
+    resizeHoldReleaseAt = Math.min(maxAt, now + RESIZE_HOLD_QUIET_MS);
+    if (now >= maxAt) {
+      releaseResizeHold();
+      return;
+    }
+    scheduleResizeHoldRelease(now);
+  };
+
   const kick = () => {
     if (raf === null && !disposed) {
       lastTick = performance.now();
@@ -564,13 +677,23 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     }
 
     if (!wasm || !enabled()) {
-      if (ctx && (trails.length || inks.length || scrollOff)) {
+      if (ctx && !resizeHoldActive && (trails.length || inks.length || scrollOff)) {
         trails.length = 0;
         inks.length = 0;
         scrollOff = 0;
         ctx.clearRect(0, 0, overlay.width, overlay.height);
       }
+      if (resizeHoldActive) {
+        draw(now);
+        kick();
+      }
       return painted;
+    }
+    if (resizeHoldActive) {
+      // Keep the snapshot painted synchronously right after term.resize() / SIGWINCH repaints
+      // so the browser never composites an intermediate erased frame before the next rAF.
+      draw(now);
+      kick();
     }
     if (hasNativeSyncOutput && !force && wasm.isPresentationHeld?.()) {
       return painted;
@@ -639,11 +762,18 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     noteInlineEcho() {
       nextForceIsInlineEcho = true;
     },
+    holdResizeSnapshot,
+    noteResizeOutput,
+    releaseResizeHold,
     scanOutput(bytes) {
       if (enabled() || sawBsu) scanOutput(bytes);
     },
     dispose() {
       disposed = true;
+      clearResizeHoldTimer();
+      resizeHoldActive = false;
+      snapCanvas = null;
+      snapCtx = null;
       if (raf !== null) cancelAnimationFrame(raf);
       renderer.render = rawRender;
       overlay.remove();

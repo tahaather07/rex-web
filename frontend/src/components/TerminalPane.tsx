@@ -692,6 +692,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
         const dispatchInputPayload = (payload: string) => {
           if (!payload) return;
+          fx.releaseResizeHold();
           jumpToLatest();
           reclaimSizeIfMismatched();
 
@@ -879,6 +880,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         let pendingClaimOwner = false;
         let resizeTimer: number | null = null;
 
+        const clearResizeLock = () => {
+          container.classList.remove('rex-resize-lock');
+        };
+
         const applyServerSize = (cols: number, rows: number) => {
           if (disposed) return;
           if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
@@ -886,11 +891,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           const nextRows = Math.max(2, Math.floor(rows));
           lastRequestedCols = nextCols;
           lastRequestedRows = nextRows;
+          if (!latestRef.current.isResizing) {
+            clearResizeLock();
+          }
           const changed = term.cols !== nextCols || term.rows !== nextRows;
           if (changed) {
             if (predictorRef.current.hasPending()) {
               predictorRef.current.reset();
               clearInlineEcho();
+            }
+            if (hydratedRef.current && latestRef.current.visible) {
+              fx.holdResizeSnapshot();
             }
             try {
               // ghostty-web's term.write() feeds wasmTerm synchronously, so applying
@@ -900,6 +911,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               // non-uniform CSS scale warping.
               runProgrammaticTerm(() => term.resize(nextCols, nextRows));
             } catch {
+              fx.releaseResizeHold();
               return;
             }
           }
@@ -1092,6 +1104,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             onData: (bytes: Uint8Array) => {
               if (disposed) return;
               fx.scanOutput(bytes);
+              fx.noteResizeOutput();
               const isAltBuffer = () => term.buffer.active.type === 'alternate';
               const wasPinned =
                 pinnedUpRef.current &&
@@ -1172,6 +1185,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           pinnedUpRef.current = false;
           clearEchoTimer();
           if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+          clearResizeLock();
           ro.disconnect();
           dataDisposable.dispose();
           stream.close();
@@ -1223,13 +1237,31 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [fontSize]);
 
-  // Flush one clean PTY resize the instant a split/floating divider drag finishes.
+  // Keep the canvas at true 1:1 scale during divider drag (and across the brief round-trip
+  // after mouseup until applyServerSize lands) so glyphs never zoom out then zoom back in.
   const prevResizingRef = useRef(isResizing);
   useEffect(() => {
     const wasResizing = prevResizingRef.current;
     prevResizingRef.current = isResizing;
-    if (wasResizing && !isResizing && hydratedRef.current && latestRef.current.visible) {
-      requestServerResizeRef.current?.(true, true);
+    const container = containerRef.current;
+    if (isResizing) {
+      container?.classList.add('rex-resize-lock');
+      return;
+    }
+    if (wasResizing && !isResizing) {
+      let releaseTimer: number | null = null;
+      if (hydratedRef.current && latestRef.current.visible) {
+        requestServerResizeRef.current?.(true, true);
+        // Safety release in case cols/rows did not actually change (no server resize APC arrives).
+        releaseTimer = window.setTimeout(() => {
+          container?.classList.remove('rex-resize-lock');
+        }, 350);
+      } else {
+        container?.classList.remove('rex-resize-lock');
+      }
+      return () => {
+        if (releaseTimer !== null) window.clearTimeout(releaseTimer);
+      };
     }
   }, [isResizing]);
 

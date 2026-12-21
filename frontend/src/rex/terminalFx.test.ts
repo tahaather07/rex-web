@@ -369,6 +369,20 @@ describe('ghostty-web next renderView compatibility', () => {
   });
 });
 
+describe('post-resize snapshot hold', () => {
+  test('captures pre-resize canvas and releases cleanly on releaseResizeHold()', () => {
+    const t = setup();
+    t.fx.holdResizeSnapshot();
+    expect(t.calls).toContain('drawImage');
+    t.fx.noteResizeOutput();
+    t.fx.releaseResizeHold();
+    // Subsequent frames stop drawing the snapshot
+    const before = t.calls.length;
+    flushFrames(performance.now() + 16, 2, 16);
+    expect(t.calls.length).toBe(before);
+  });
+});
+
 describe('lifecycle', () => {
   test('dispose restores the original render and removes the overlay', () => {
     const t = setup();

@@ -1692,6 +1692,14 @@ button {
   outline: none;
 }
 
+/* During a local divider drag (and until the single post-release server resize lands),
+   keep the terminal canvas at true 1:1 pixel scale clipped by overflow:hidden so glyphs
+   never shrink/zoom-out while dragging narrower and then zoom back in on mouseup. */
+.rex-xterm-host.rex-resize-lock canvas {
+  max-width: none;
+  max-height: none;
+}
+
 /* Floating Bottom-Right Glass Pill ("↓ Latest") */
 .rex-jump-latest {
   position: absolute;
