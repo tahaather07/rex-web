@@ -119,3 +119,24 @@ export function applyLatchedModifiers(
   const consumed = (ctrlOn && isLatchOneShot(latch.ctrl)) || (altOn && isLatchOneShot(latch.alt));
   return { out, consumed };
 }
+
+export type TerminalDataKind = 'user' | 'focus' | 'mouse' | 'vt-response';
+
+// Automatic VT responses synthesized by libghostty/ghostty-web (Mode 2048 resize reports,
+// DA1/DA2/DA3, DSR/CPR, DECRQM, Kitty keyboard query, XTVERSION/DCS, OSC 4/10/11/12).
+// Rex server runs its own VT emulator on the host and answers these natively; forwarding
+// browser-synthesized replies duplicates responses and triggers multi-client resize loops.
+const VT_RESPONSE_RE =
+  /^(?:\x1b\[48;\d+;\d+(?:;\d+;\d+)?t|\x1b\[[?>=][\d;]*c|\x1b\[\??\d+(?:;\d+)?[Rn]|\x1b\[\??\d+;\d+\$y|\x1b\[\?\d+u|\x1bP[^\x1b]*\x1b\\|\x1b\](?:4;\d+;|1[012];)[^\x07\x1b]*(?:\x07|\x1b\\))$/;
+
+const SGR_MOUSE_RE = /^\x1b\[<\d+;\d+;\d+[Mm]$/;
+
+export function classifyTerminalData(data: string): TerminalDataKind {
+  if (!data) return 'user';
+  if (data === '\x1b[I' || data === '\x1b[O') return 'focus';
+  if (SGR_MOUSE_RE.test(data) || (data.length === 6 && data.startsWith('\x1b[M'))) {
+    return 'mouse';
+  }
+  if (VT_RESPONSE_RE.test(data)) return 'vt-response';
+  return 'user';
+}

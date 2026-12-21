@@ -37,6 +37,7 @@ import { createAppShortcutPassthrough, detectIsMac } from '../rex/keyRouting';
 import { installMobileInput, type MobileInputHandle } from '../rex/mobileInput';
 import {
   applyLatchedModifiers,
+  classifyTerminalData,
   encodeTermKey,
   isLatchActive,
   isLatchOneShot,
@@ -653,11 +654,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         };
 
         let isImeComposing = false;
+        let inProgrammaticTermCall = 0;
+
+        const runProgrammaticTerm = <T,>(fn: () => T): T => {
+          inProgrammaticTermCall++;
+          try {
+            return fn();
+          } finally {
+            inProgrammaticTermCall--;
+          }
+        };
 
         // If another Rex client owns the terminal size, our grid can be larger/smaller than
         // this pane. Typing here means we are the active client: take ownership and refit.
         let lastReclaimAt = 0;
         const reclaimSizeIfMismatched = () => {
+          if (!latestRef.current.focused) return;
+          if (typeof document !== 'undefined') {
+            if (document.visibilityState !== 'visible') return;
+            if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
+          }
           const now = Date.now();
           if (now - lastReclaimAt < 1500) return;
           let proposed: { cols: number; rows: number } | undefined;
@@ -838,6 +854,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         onRegisterInputRef.current?.(handleTermInput);
 
         const dataDisposable = term.onData((data) => {
+          // Drop synthetic VT/Mode 2048 responses triggered synchronously during write/resize/reset;
+          // Rex server's host VT emulator already answers terminal queries natively.
+          if (inProgrammaticTermCall > 0) return;
+          const kind = classifyTerminalData(data);
+          if (kind === 'vt-response') return;
+          if (kind === 'focus' || kind === 'mouse') {
+            // Forward focus/mouse reports without stealing PTY size ownership or snapping scroll.
+            control.writeTerminal(sessionId, block.block_id, data);
+            return;
+          }
           sendRawInput(data);
         });
 
@@ -880,7 +906,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               // term.resize() synchronously here executes at the exact in-band byte
               // boundary between pre-resize and post-resize PTY output (and triggers
               // its own full render internally).
-              term.resize(nextCols, nextRows);
+              runProgrammaticTerm(() => term.resize(nextCols, nextRows));
             } catch {
               return;
             }
@@ -1045,13 +1071,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               }
               if (targetCols !== undefined && targetRows !== undefined) {
                 try {
-                  term.resize(targetCols, targetRows);
-                  term.renderer?.resize(targetCols, targetRows);
+                  runProgrammaticTerm(() => {
+                    term.resize(targetCols, targetRows);
+                    term.renderer?.resize(targetCols, targetRows);
+                  });
                 } catch {
                   // ignore
                 }
               }
-              term.reset();
+              runProgrammaticTerm(() => term.reset());
               setPinned(false);
               // Sync SelectionManager's wasmTerm handle after reset() recreates the WASM terminal
               const termInternal = term as unknown as {
@@ -1064,15 +1092,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 if (disposed) return;
                 isHydrated = true;
                 hydratedRef.current = true;
-                lastRequestedCols = 0;
-                lastRequestedRows = 0;
+                lastRequestedCols = term.cols;
+                lastRequestedRows = term.rows;
                 if (term.renderer && term.wasmTerm) {
                   term.renderer.render(term.wasmTerm, true, term.viewportY, term);
                 }
                 requestServerResize(false);
               };
               if (vt) {
-                term.write(vt, finishHydration);
+                runProgrammaticTerm(() => term.write(vt, finishHydration));
               } else {
                 queueMicrotask(finishHydration);
               }
@@ -1090,23 +1118,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               if (wasPinned) suppressAutoSnap = true;
               try {
                 if (predictorRef.current.hasPending()) {
-                  term.write(bytes, () => {
-                    if (disposed) return;
-                    const buf = term.buffer.active;
-                    if (buf.type === 'alternate') {
-                      predictorRef.current.reset();
-                      clearInlineEcho();
-                      return;
-                    }
-                    const nextPred = predictorRef.current.reconcileWithBuffer(
-                      buf.cursorY,
-                      buf.cursorX,
-                      readBufferLineSlice,
-                    );
-                    updateInlineEcho(nextPred);
-                  });
+                  runProgrammaticTerm(() =>
+                    term.write(bytes, () => {
+                      if (disposed) return;
+                      const buf = term.buffer.active;
+                      if (buf.type === 'alternate') {
+                        predictorRef.current.reset();
+                        clearInlineEcho();
+                        return;
+                      }
+                      const nextPred = predictorRef.current.reconcileWithBuffer(
+                        buf.cursorY,
+                        buf.cursorX,
+                        readBufferLineSlice,
+                      );
+                      updateInlineEcho(nextPred);
+                    }),
+                  );
                 } else {
-                  term.write(bytes);
+                  runProgrammaticTerm(() => term.write(bytes));
                 }
               } finally {
                 suppressAutoSnap = false;

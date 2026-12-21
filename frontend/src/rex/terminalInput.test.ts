@@ -1,7 +1,7 @@
 // @ts-ignore - bun:test types are provided at runtime by Bun
 import { describe, expect, test } from 'bun:test';
 import { computeCompositionDelta } from './mobileInput';
-import { applyLatchedModifiers, encodeTermKey } from './termKeys';
+import { applyLatchedModifiers, classifyTerminalData, encodeTermKey } from './termKeys';
 import { createAppShortcutPassthrough } from './keyRouting';
 
 function makeKeyEvent(
@@ -181,5 +181,29 @@ describe('createAppShortcutPassthrough', () => {
     expect(handler(makeKeyEvent({ key: 'k', metaKey: true }))).toBe(false);
     expect(handler(makeKeyEvent({ key: 'k', ctrlKey: true, shiftKey: true, altKey: true }))).toBe(false);
     expect(handler(makeKeyEvent({ key: 'x', ctrlKey: true, shiftKey: true }))).toBe(false);
+  });
+});
+
+describe('classifyTerminalData', () => {
+  test('identifies synthetic VT/query/Mode 2048 responses so they can be suppressed', () => {
+    expect(classifyTerminalData('\x1b[48;45;56;720;448t')).toBe('vt-response');
+    expect(classifyTerminalData('\x1b[48;50;65t')).toBe('vt-response');
+    expect(classifyTerminalData('\x1b[?62;22c')).toBe('vt-response');
+    expect(classifyTerminalData('\x1b[>1;10;0c')).toBe('vt-response');
+    expect(classifyTerminalData('\x1b[12;34R')).toBe('vt-response');
+    expect(classifyTerminalData('\x1b[?2048;1$y')).toBe('vt-response');
+    expect(classifyTerminalData('\x1b[?0u')).toBe('vt-response');
+    expect(classifyTerminalData('\x1bP>|ghostty 1.0\x1b\\')).toBe('vt-response');
+    expect(classifyTerminalData('\x1b]11;rgb:0c0c/0c0c/0c0c\x1b\\')).toBe('vt-response');
+  });
+
+  test('separates Mode 1004 focus and mouse reports from human typing', () => {
+    expect(classifyTerminalData('\x1b[I')).toBe('focus');
+    expect(classifyTerminalData('\x1b[O')).toBe('focus');
+    expect(classifyTerminalData('\x1b[<0;12;5M')).toBe('mouse');
+    expect(classifyTerminalData('\x1b[<64;12;5M')).toBe('mouse');
+    expect(classifyTerminalData('a')).toBe('user');
+    expect(classifyTerminalData('\x1b[A')).toBe('user');
+    expect(classifyTerminalData('\r')).toBe('user');
   });
 });
