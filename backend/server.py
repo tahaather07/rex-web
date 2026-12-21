@@ -97,7 +97,8 @@ STATIC_SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; "
-        "img-src 'self' data: blob:; connect-src 'self' wss://*.ts.net https://*.ts.net; worker-src 'self' blob:; object-src 'none'; "
+        "img-src 'self' data: blob:; connect-src 'self' wss://*.ts.net wss://*.ts.net:* https://*.ts.net https://*.ts.net:* data:; "
+        "worker-src 'self' blob:; object-src 'none'; "
         "base-uri 'self'; frame-src 'self' https: http: blob:; frame-ancestors 'none'"
     ),
 }
@@ -935,19 +936,21 @@ class RexGatewayServer:
                 return
 
             # Static frontend fallback (when running locally without Vercel)
-            if method == "GET" and DIST_DIR.is_dir():
+            if method in ("GET", "HEAD") and DIST_DIR.is_dir():
                 candidate = resolve_static_file(DIST_DIR, path)
                 if candidate is None:
                     await self._send_json(writer, 404, {"error": "Not found"}, reason="Not Found", origin=origin)
                     return
                 ctype = STATIC_MIME_TYPES.get(candidate.suffix.lower()) or mimetypes.guess_type(str(candidate))[0]
+                raw = candidate.read_bytes()
                 await self._send_http(
                     writer,
                     200,
                     "OK",
-                    candidate.read_bytes(),
+                    b"" if method == "HEAD" else raw,
                     content_type=ctype or "application/octet-stream",
                     origin=origin,
+                    extra_headers={"Content-Length": str(len(raw))} if method == "HEAD" else None,
                     static=True,
                 )
                 return

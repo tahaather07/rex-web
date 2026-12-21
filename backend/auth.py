@@ -288,7 +288,7 @@ def check_same_origin(method: str, is_websocket: bool, headers: Mapping[str, str
     equals the Host header. Plain GETs are exempt (they cannot be read cross-origin
     because no CORS headers are ever sent).
     """
-    if not is_websocket and method.upper() == "GET":
+    if not is_websocket and method.upper() in ("GET", "HEAD"):
         return True, "ok"
     origin = (headers.get("origin") or "").strip()
     if not origin:

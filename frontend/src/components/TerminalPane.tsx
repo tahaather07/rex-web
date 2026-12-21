@@ -48,7 +48,7 @@ import {
 } from '../rex/termKeys';
 import { installTouchScroll } from '../rex/touchScroll';
 import { installTerminalFx, type TerminalFx } from '../rex/terminalFx';
-import { getAnimationsEnabled } from '../rex/motion';
+import { getAnimationsEnabled, getAnimationStyle } from '../rex/motion';
 import type { BlockSummary, PreviewTarget, TerminalBlockMeta } from '../rex/types';
 
 export type { LatchState, ModifierLatch, TermInput, TermKeyName };
@@ -204,25 +204,6 @@ const GHOSTTY_THEMES: Record<ThemeName, ITheme> = {
   light: LIGHT_GHOSTTY_THEME,
 };
 
-const PALETTE_KEYS = [
-  'black',
-  'red',
-  'green',
-  'yellow',
-  'blue',
-  'magenta',
-  'cyan',
-  'white',
-  'brightBlack',
-  'brightRed',
-  'brightGreen',
-  'brightYellow',
-  'brightBlue',
-  'brightMagenta',
-  'brightCyan',
-  'brightWhite',
-] as const;
-
 function buildGhosttyTheme(
   theme: ThemeName,
   focused: boolean,
@@ -248,23 +229,6 @@ function parseHexRgb(hex: string): RgbTuple {
     parseInt(clean.slice(2, 4), 16),
     parseInt(clean.slice(4, 6), 16),
   ];
-}
-
-function extractPaletteRgb(theme: ITheme): RgbTuple[] {
-  return PALETTE_KEYS.map((key) => parseHexRgb(theme[key] ?? '#000000'));
-}
-
-function rgbEqual(a: RgbTuple, b: RgbTuple): boolean {
-  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
-}
-
-function lerpHexColor(fromHex: string, toHex: string, t: number): string {
-  const [r1, g1, b1] = parseHexRgb(fromHex);
-  const [r2, g2, b2] = parseHexRgb(toHex);
-  const r = Math.round(r1 + (r2 - r1) * t);
-  const g = Math.round(g1 + (g2 - g1) * t);
-  const b = Math.round(b1 + (b2 - b1) * t);
-  return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
 }
 
 function waitForMonoFont(timeoutMs = 400): Promise<void> {
@@ -370,6 +334,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     let disposed = false;
     let cleanup: (() => void) | null = null;
+    let fxHandle: TerminalFx | null = null;
 
     const clearUnderlineTimer = () => {
       if (echoUnderlineTimerRef.current !== null) {
@@ -393,6 +358,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (repaint && hadPred) {
         const t = termRef.current;
         if (t?.renderer && t.wasmTerm) {
+          fxHandle?.noteInlineEcho();
           t.renderer.render(t.wasmTerm, true, t.viewportY, t);
         }
       }
@@ -445,23 +411,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           }, 0);
         }
 
-        // Dynamic surface/theme remapping for CanvasRenderer:
-        // libghostty bakes the initial bg/fg/palette RGB into RenderState cells, so we remap
-        // cells matching those baked colors before each line renders to enable smooth 200ms
-        // focus/unfocus card crossfades and instant dark/light theme toggles with zero reconnects.
-        const origBg = parseHexRgb(initialBg);
-        const origFg = parseHexRgb(initialGhosttyTheme.foreground ?? '#e4e8f0');
-        const origPalette = extractPaletteRgb(initialGhosttyTheme);
+        // Keep current bg/fg RGB cached for inline local-echo cell patching; ghostty-web@0.4.0-next+
+        // updates default/palette colors natively in WASM via `term.options.theme = nextTheme`.
         const activeThemeRgb = {
-          bg: origBg as RgbTuple,
-          fg: origFg as RgbTuple,
-          palette: origPalette,
-          remapBg: false,
-          remapTheme: false,
+          bg: parseHexRgb(initialBg) as RgbTuple,
+          fg: parseHexRgb(initialGhosttyTheme.foreground ?? '#e4e8f0') as RgbTuple,
         };
 
         type RenderLineFn = (cells: GhosttyCell[], y: number, cols: number) => void;
-        type RenderCursorFn = (x: number, y: number) => void;
+        type RenderCursorFn = (x: number, y: number, style?: unknown) => void;
         const rendererInternal = term.renderer as unknown as {
           renderLine?: RenderLineFn;
           renderCursor?: RenderCursorFn;
@@ -469,52 +427,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         if (rendererInternal && typeof rendererInternal.renderLine === 'function') {
           const origRenderLine = rendererInternal.renderLine.bind(rendererInternal);
           rendererInternal.renderLine = (cells: GhosttyCell[], y: number, cols: number) => {
-            if (activeThemeRgb.remapBg || activeThemeRgb.remapTheme) {
-              const [obR, obG, obB] = origBg;
-              const [nbR, nbG, nbB] = activeThemeRgb.bg;
-              const [ofR, ofG, ofB] = origFg;
-              const [nfR, nfG, nfB] = activeThemeRgb.fg;
-              const remapTheme = activeThemeRgb.remapTheme;
-
-              for (let i = 0; i < cells.length; i++) {
-                const c = cells[i];
-                if (c.bg_r === obR && c.bg_g === obG && c.bg_b === obB) {
-                  c.bg_r = nbR;
-                  c.bg_g = nbG;
-                  c.bg_b = nbB;
-                } else if (remapTheme) {
-                  for (let p = 0; p < 16; p++) {
-                    const op = origPalette[p];
-                    if (c.bg_r === op[0] && c.bg_g === op[1] && c.bg_b === op[2]) {
-                      const np = activeThemeRgb.palette[p];
-                      c.bg_r = np[0];
-                      c.bg_g = np[1];
-                      c.bg_b = np[2];
-                      break;
-                    }
-                  }
-                }
-                if (remapTheme) {
-                  if (c.fg_r === ofR && c.fg_g === ofG && c.fg_b === ofB) {
-                    c.fg_r = nfR;
-                    c.fg_g = nfG;
-                    c.fg_b = nfB;
-                  } else {
-                    for (let p = 0; p < 16; p++) {
-                      const op = origPalette[p];
-                      if (c.fg_r === op[0] && c.fg_g === op[1] && c.fg_b === op[2]) {
-                        const np = activeThemeRgb.palette[p];
-                        c.fg_r = np[0];
-                        c.fg_g = np[1];
-                        c.fg_b = np[2];
-                        break;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-
             const pred = activePredRef.current;
             if (
               pred &&
@@ -591,7 +503,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
         if (rendererInternal && typeof rendererInternal.renderCursor === 'function') {
           const origRenderCursor = rendererInternal.renderCursor.bind(rendererInternal);
-          rendererInternal.renderCursor = (x: number, y: number) => {
+          rendererInternal.renderCursor = (x: number, y: number, style?: unknown) => {
             const pred = activePredRef.current;
             if (
               pred &&
@@ -599,15 +511,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               term.getViewportY() === 0
             ) {
               const targetCol = Math.max(0, Math.min(term.cols - 1, pred.cursorCol));
-              origRenderCursor(targetCol, pred.anchorRow);
+              origRenderCursor(targetCol, pred.anchorRow, style);
               return;
             }
-            origRenderCursor(x, y);
+            origRenderCursor(x, y, style);
           };
         }
 
-        // Cursor trail / ink-in / scroll slide / synchronized-output hold (see rex/terminalFx.ts)
-        const fx: TerminalFx = installTerminalFx(term, container, { enabled: getAnimationsEnabled });
+        // Cursor trail / scroll slide (see rex/terminalFx.ts)
+        const fx: TerminalFx = installTerminalFx(term, container, {
+          enabled: getAnimationsEnabled,
+          style: getAnimationStyle,
+          getCursorOverride: () => {
+            const pred = activePredRef.current;
+            if (!pred || term.buffer.active.type === 'alternate' || term.getViewportY() > 0) {
+              return null;
+            }
+            return { x: Math.max(0, Math.min(term.cols - 1, pred.cursorCol)), y: pred.anchorRow };
+          },
+        });
+        fxHandle = fx;
 
         // Prompt icons (powerlevel10k, starship) use Nerd Font glyphs. Canvas text does not trigger
         // @font-face loading by itself, so load the symbols font explicitly and repaint when ready.
@@ -619,17 +542,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
 
         const applyTheme = (nextTheme: ITheme) => {
-          const renderer = term.renderer;
-          if (!renderer) return;
           activeThemeRgb.bg = parseHexRgb(nextTheme.background ?? initialBg);
           activeThemeRgb.fg = parseHexRgb(nextTheme.foreground ?? initialGhosttyTheme.foreground ?? '#e4e8f0');
-          activeThemeRgb.palette = extractPaletteRgb(nextTheme);
-          activeThemeRgb.remapBg = !rgbEqual(activeThemeRgb.bg, origBg);
-          activeThemeRgb.remapTheme = !rgbEqual(activeThemeRgb.fg, origFg);
-          renderer.setTheme(nextTheme);
-          if (term.wasmTerm) {
-            renderer.render(term.wasmTerm, true, term.viewportY, term);
-          }
+          term.options.theme = nextTheme;
         };
 
         applyThemeRef.current = applyTheme;
@@ -703,6 +618,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
           activePredRef.current = pred;
           if (term.renderer && term.wasmTerm) {
+            fx.noteInlineEcho();
             term.renderer.render(term.wasmTerm, true, term.viewportY, term);
           }
 
@@ -934,42 +850,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         let lastRequestedRows = 0;
         let pendingClaimOwner = false;
         let resizeTimer: number | null = null;
-        let resyncTimer: number | null = null;
-        let resyncSeq = 0;
-
-        const scheduleServerResync = (targetCols: number, targetRows: number) => {
-          if (resyncTimer !== null) window.clearTimeout(resyncTimer);
-          const mySeq = ++resyncSeq;
-          resyncTimer = window.setTimeout(() => {
-            resyncTimer = null;
-            if (disposed || mySeq !== resyncSeq || !isHydrated) return;
-            if (term.cols !== targetCols || term.rows !== targetRows) return;
-            void control
-              .formatTerminalVt(sessionId, block.block_id)
-              .then((freshVt) => {
-                if (disposed || mySeq !== resyncSeq || !freshVt) return;
-                if (term.cols !== targetCols || term.rows !== targetRows) return;
-                if (predictorRef.current.hasPending()) {
-                  predictorRef.current.reset();
-                  clearInlineEcho();
-                }
-                term.reset();
-                const termInternal = term as unknown as {
-                  selectionManager?: { wasmTerm?: unknown };
-                };
-                if (termInternal.selectionManager && term.wasmTerm) {
-                  termInternal.selectionManager.wasmTerm = term.wasmTerm;
-                }
-                term.write(freshVt, () => {
-                  if (disposed || mySeq !== resyncSeq) return;
-                  if (term.renderer && term.wasmTerm) {
-                    term.renderer.render(term.wasmTerm, true, term.viewportY, term);
-                  }
-                });
-              })
-              .catch(() => {});
-          }, 400);
-        };
 
         const applyServerSize = (cols: number, rows: number) => {
           if (disposed) return;
@@ -982,20 +862,44 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               predictorRef.current.reset();
               clearInlineEcho();
             }
+            // FLIP: remember where each canvas is drawn so the grid change glides smoothly
+            // from its previous visual bounds instead of popping abruptly.
+            const flipStyle = getAnimationStyle();
+            const canvases =
+              flipStyle === 'off' || !hydratedRef.current
+                ? []
+                : Array.from(container.querySelectorAll('canvas'));
+            const firstRects = canvases.map((c) => {
+              c.getAnimations().forEach((a) => a.cancel());
+              return c.getBoundingClientRect();
+            });
             try {
               // ghostty-web's term.write() feeds wasmTerm synchronously, so applying
               // term.resize() synchronously here executes at the exact in-band byte
-              // boundary between pre-resize and post-resize PTY output.
+              // boundary between pre-resize and post-resize PTY output (and triggers
+              // its own full render internally).
               term.resize(nextCols, nextRows);
             } catch {
               return;
             }
-            // ghostty-web@0.4.0's WASM resize/reflow can corrupt scrollback rows and
-            // codepoints on wide/dense TUI output; re-sync the exact screen from Rex.
-            scheduleServerResync(nextCols, nextRows);
-          }
-          if (term.renderer && term.wasmTerm) {
-            term.renderer.render(term.wasmTerm, true, term.viewportY, term);
+            canvases.forEach((c, i) => {
+              const a = firstRects[i];
+              const b = c.getBoundingClientRect();
+              if (a.width < 4 || a.height < 4 || b.width < 4 || b.height < 4) return;
+              const sx = a.width / b.width;
+              const sy = a.height / b.height;
+              if (Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) return;
+              c.animate(
+                [
+                  { transformOrigin: 'top left', transform: `scale(${sx}, ${sy})` },
+                  { transformOrigin: 'top left', transform: 'scale(1, 1)' },
+                ],
+                {
+                  duration: flipStyle === 'snappy' ? 140 : 220,
+                  easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                },
+              );
+            });
           }
         };
 
@@ -1222,6 +1126,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           if (roDebounceTimer !== null) window.clearTimeout(roDebounceTimer);
           disposeTouchScroll();
           fx.dispose();
+          fxHandle = null;
           mobileInput.dispose();
           scrollDisposable.dispose();
           bufferChangeDisposable.dispose();
@@ -1231,7 +1136,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           pinnedUpRef.current = false;
           clearEchoTimer();
           if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-          if (resyncTimer !== null) window.clearTimeout(resyncTimer);
           ro.disconnect();
           dataDisposable.dispose();
           stream.close();
@@ -1325,7 +1229,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [visible]);
 
-  // Dynamically crossfade Ghostty surface when focus toggles so canvas blends into floating pane card
+  // Sync Ghostty surface theme once when focus or theme changes (CSS transitions handle the
+  // pane chrome/focus-ring glide without forcing 60fps full-canvas JS redraws).
   useEffect(() => {
     const term = termRef.current;
     const applyTheme = applyThemeRef.current;
@@ -1338,43 +1243,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     term.options.cursorBlink = focused;
 
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-    // Instant switch on theme change, reduced motion, or already matching surface
-    if (prev.theme !== theme || prefersReducedMotion || (prev.bg === targetBg && prev.cursor === targetCursor)) {
-      renderedSurfaceRef.current = { theme, bg: targetBg, cursor: targetCursor };
-      applyTheme(buildGhosttyTheme(theme, focused, targetBg, targetCursor));
+    if (prev.theme === theme && prev.bg === targetBg && prev.cursor === targetCursor) {
       return;
     }
 
-    const fromBg = prev.bg;
-    const fromCursor = prev.cursor;
-    const durationMs = 200;
-    const startTime = performance.now();
-    let rafId = 0;
-
-    const tick = (now: number) => {
-      const elapsed = now - startTime;
-      const rawT = Math.min(1, elapsed / durationMs);
-      // Matches Rex ease-out curve feel
-      const easedT = 1 - Math.pow(1 - rawT, 3);
-      const nextBg = rawT >= 1 ? targetBg : lerpHexColor(fromBg, targetBg, easedT);
-      const nextCursor = rawT >= 1 ? targetCursor : lerpHexColor(fromCursor, targetCursor, easedT);
-
-      renderedSurfaceRef.current = { theme, bg: nextBg, cursor: nextCursor };
-      applyThemeRef.current?.(buildGhosttyTheme(theme, focused, nextBg, nextCursor));
-
-      if (rawT < 1) {
-        rafId = requestAnimationFrame(tick);
-      }
-    };
-
-    rafId = requestAnimationFrame(tick);
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-    };
+    renderedSurfaceRef.current = { theme, bg: targetBg, cursor: targetCursor };
+    applyTheme(buildGhosttyTheme(theme, focused, targetBg, targetCursor));
   }, [theme, focused]);
 
   // Focus Ghostty terminal when pane becomes focused on desktop (only when visible)

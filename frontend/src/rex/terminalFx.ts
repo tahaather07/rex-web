@@ -20,11 +20,17 @@ import type { Terminal } from 'ghostty-web';
 export interface TerminalFxOptions {
   /** Called every frame; return false to disable all effects (settings toggle / reduced motion). */
   enabled: () => boolean;
+  /** Optional style hook ('snappy' vs 'natural') to tighten trail/scroll durations. */
+  style?: () => 'snappy' | 'natural' | 'off';
+  /** Optional predicted cursor position (local echo) so trails follow keystrokes immediately. */
+  getCursorOverride?: () => { x: number; y: number } | null;
 }
 
 export interface TerminalFx {
   /** Tell the effects the user just scrolled (wheel / touch / keys), so row shifts animate. */
   noteUserScroll(): void;
+  /** Mark the next forced render as a local-echo repaint so cursor trails stay continuous. */
+  noteInlineEcho(): void;
   /** Feed raw output bytes so DEC 2026 synchronized-output hold can be tracked. */
   scanOutput(bytes: Uint8Array): void;
   dispose(): void;
@@ -67,10 +73,18 @@ interface WasmLike {
   getLine(y: number): CellLike[] | null;
   isRowDirty(y: number): boolean;
   clearDirty?: () => void;
+  getRenderView?: () => unknown;
+  getPresentation?: () => unknown;
+  isPresentationHeld?: () => boolean;
+}
+
+interface PaintedRange {
+  start: number;
+  end: number;
 }
 
 interface RendererLike {
-  render: (...args: unknown[]) => void;
+  render: (...args: unknown[]) => PaintedRange | undefined | void;
   getCanvas(): HTMLCanvasElement;
   theme?: { background?: string; cursor?: string };
 }
@@ -109,7 +123,7 @@ function corners(r: Rect): Array<[number, number]> {
 export function installTerminalFx(term: Terminal, host: HTMLElement, opts: TerminalFxOptions): TerminalFx {
   const renderer = term.renderer as unknown as RendererLike | undefined;
   if (!renderer || typeof renderer.render !== 'function') {
-    return { noteUserScroll() {}, scanOutput() {}, dispose() {} };
+    return { noteUserScroll() {}, noteInlineEcho() {}, scanOutput() {}, dispose() {} };
   }
 
   const termCanvas = renderer.getCanvas();
@@ -125,6 +139,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
   // --- cursor / trail state -----------------------------------------------------------------
   let lastCell: { x: number; y: number } | null = null;
   let virtualCell: { x: number; y: number } | null = null;
+  let nextForceIsInlineEcho = false;
   const trails: Trail[] = [];
   const inks: Ink[] = [];
 
@@ -196,6 +211,14 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     return virtualCell;
   };
 
+  const isSnappy = (): boolean => {
+    try {
+      return opts.style?.() === 'snappy';
+    } catch {
+      return false;
+    }
+  };
+
   const startTrail = (fromCell: { x: number; y: number }, toCell: { x: number; y: number }, now: number) => {
     const from = cellRect(fromCell.x, fromCell.y);
     const to = cellRect(toCell.x, toCell.y);
@@ -208,12 +231,13 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     const cy = from.y + from.h / 2;
     const lead = corners(from).map(([px, py]) => (px - cx) * ux + (py - cy) * uy > 0);
     const cells = Math.hypot(toCell.x - fromCell.x, toCell.y - fromCell.y);
+    const scale = isSnappy() ? 0.65 : 1;
     trails.push({
       from,
       to,
       t0: now,
-      durLead: TRAIL_LEAD_MS + Math.min(40, cells * 4),
-      durTrail: TRAIL_LAG_MS + Math.min(120, cells * 8),
+      durLead: Math.round((TRAIL_LEAD_MS + Math.min(40, cells * 4)) * scale),
+      durTrail: Math.round((TRAIL_LAG_MS + Math.min(120, cells * 8)) * scale),
       lead,
     });
     if (trails.length > MAX_TRAILS) trails.shift();
@@ -224,13 +248,19 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
   const trackCursor = (wasm: WasmLike, dirtyRows: number[] | null, now: number) => {
     let cell: { x: number; y: number } | null = null;
     if (term.getViewportY() === 0) {
-      const cur = wasm.getCursor();
-      if (cur.visible) {
-        cell = { x: cur.x, y: cur.y };
+      const override = opts.getCursorOverride?.() ?? null;
+      if (override) {
+        cell = override;
         virtualCell = null;
       } else {
-        virtualCell = findVirtualCursor(wasm, dirtyRows);
-        cell = virtualCell;
+        const cur = wasm.getCursor();
+        if (cur.visible) {
+          cell = { x: cur.x, y: cur.y };
+          virtualCell = null;
+        } else {
+          virtualCell = findVirtualCursor(wasm, dirtyRows);
+          cell = virtualCell;
+        }
       }
     }
     if (!cell) {
@@ -322,9 +352,10 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     let r1 = b;
     if (k > 0) r1 = Math.min(rows, b + k);
     else r0 = Math.max(0, a + k);
-    // Do not swallow a fixed footer/header that did not move.
-    while (r1 > r0 && r1 > b && sig[r1 - 1] === prev[r1 - 1] && sig[r1 - 1] !== 0) r1--;
-    while (r0 < r1 && r0 < a && sig[r0] === prev[r0] && sig[r0] !== 0) r0++;
+    // Do not swallow a fixed footer/header that did not move. Unchanged blank rows count too: a
+    // blank spacer under a fixed input box would otherwise stop the trim and drag the footer along.
+    while (r1 > r0 && r1 > b && sig[r1 - 1] === prev[r1 - 1]) r1--;
+    while (r0 < r1 && r0 < a && sig[r0] === prev[r0]) r0++;
     if (r1 - r0 < 3) return;
 
     const { ch } = cellSize();
@@ -353,7 +384,8 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     // scroll slide
     if (scrollRegion && Math.abs(scrollOff) > 0.4) {
       const dt = Math.min(64, Math.max(1, now - lastTick));
-      scrollOff *= Math.exp(-dt / SCROLL_TAU_MS);
+      const tau = isSnappy() ? SCROLL_TAU_MS * 0.65 : SCROLL_TAU_MS;
+      scrollOff *= Math.exp(-dt / tau);
       if (Math.abs(scrollOff) < 0.4) {
         scrollOff = 0;
       } else {
@@ -465,19 +497,26 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     if (wasm) lastWasm = wasm;
     const force = Boolean(args[1]);
     const now = performance.now();
+    const hasNativeRenderView = Boolean(wasm && typeof wasm.getRenderView === 'function');
+    const hasNativeSyncOutput = Boolean(
+      wasm && (typeof wasm.getPresentation === 'function' || typeof wasm.isPresentationHeld === 'function'),
+    );
 
-    if (!force && holdUntil !== 0) {
-      if (now < holdUntil) return; // between BSU and ESU: keep showing the last complete frame
+    if (!force && !hasNativeSyncOutput && holdUntil !== 0) {
+      if (now < holdUntil) return undefined; // between BSU and ESU: keep showing the last complete frame
       holdUntil = 0;
     }
 
-    // Read which rows are dirty at the moment the renderer clears them. Querying earlier (or calling
-    // needsFullRedraw(), which runs update() internally) would change what the renderer sees and
-    // can make it skip repainting rows.
+    // Read which rows are dirty.
+    // - On ghostty-web@0.4.0-next+, CanvasRenderer unwraps `wasm.getRenderView()` and returns
+    //   the exact inclusive repainted row range `{ start, end } | undefined` (never calling
+    //   `wasm.clearDirty()` directly).
+    // - On legacy 0.4.0 (or mocks without `getRenderView`), hook `wasm.clearDirty()` at the
+    //   moment the renderer clears dirty flags.
     let dirtyRows: number[] | null = [];
     let restoreClear: (() => void) | null = null;
     let captured: number[] | null | undefined;
-    if (wasm && enabled() && typeof wasm.clearDirty === 'function') {
+    if (wasm && enabled() && !hasNativeRenderView && typeof wasm.clearDirty === 'function') {
       const protoClear = wasm.clearDirty;
       const hadOwn = Object.prototype.hasOwnProperty.call(wasm, 'clearDirty');
       (wasm as unknown as { clearDirty: () => void }).clearDirty = function () {
@@ -501,13 +540,28 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       };
     }
 
+    let painted: PaintedRange | undefined | void;
     try {
-      origRender(...args);
+      painted = origRender(...args);
     } finally {
       restoreClear?.();
     }
-    if (captured !== undefined) dirtyRows = captured;
-    else if (force) dirtyRows = null;
+
+    if (painted && typeof painted === 'object' && typeof painted.start === 'number' && typeof painted.end === 'number') {
+      const start = Math.max(0, painted.start);
+      const end = Math.min(term.rows - 1, painted.end);
+      if (force || end - start + 1 >= term.rows) {
+        dirtyRows = null;
+      } else {
+        const rows: number[] = [];
+        for (let y = start; y <= end; y++) rows.push(y);
+        dirtyRows = rows;
+      }
+    } else if (captured !== undefined) {
+      dirtyRows = captured;
+    } else if (force) {
+      dirtyRows = null;
+    }
 
     if (!wasm || !enabled()) {
       if (ctx && (trails.length || inks.length || scrollOff)) {
@@ -516,9 +570,14 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
         scrollOff = 0;
         ctx.clearRect(0, 0, overlay.width, overlay.height);
       }
-      return;
+      return painted;
     }
-    if (force) {
+    if (hasNativeSyncOutput && !force && wasm.isPresentationHeld?.()) {
+      return painted;
+    }
+    const isInlineEchoRepaint = force && nextForceIsInlineEcho;
+    nextForceIsInlineEcho = false;
+    if (force && !isInlineEchoRepaint) {
       // hydrate / theme change / resize: reposition without animating
       lastCell = null;
       prevSig = null;
@@ -532,6 +591,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       // Effects must never break rendering.
     }
     if (trails.length || inks.length || Math.abs(scrollOff) > 0.4) kick();
+    return painted;
   };
 
   const scanOutput = (bytes: Uint8Array) => {
@@ -575,6 +635,9 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
           prevSig = null;
         }
       }
+    },
+    noteInlineEcho() {
+      nextForceIsInlineEcho = true;
     },
     scanOutput(bytes) {
       if (enabled() || sawBsu) scanOutput(bytes);

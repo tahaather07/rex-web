@@ -33,7 +33,16 @@ export function isLocalOrigin(): boolean {
 
 export function getInitialGatewayUrl(): string {
   const saved = localStorage.getItem(STORAGE_KEYS.gatewayUrl);
-  if (saved) return saved.replace(/\/+$/, '');
+  if (saved) {
+    const clean = saved.replace(/\/+$/, '');
+    // Ignore stale loopback URLs when served from a Tailscale HTTPS gateway origin.
+    const isRemoteTs =
+      typeof window !== 'undefined' && window.location.hostname.endsWith('.ts.net');
+    const isLoopbackSaved = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(clean);
+    if (!isRemoteTs || !isLoopbackSaved) {
+      return clean;
+    }
+  }
   // When running Vite dev or served directly from the local gateway, use same origin
   if (isLocalOrigin()) return '';
   return DEFAULT_GATEWAY_URL;

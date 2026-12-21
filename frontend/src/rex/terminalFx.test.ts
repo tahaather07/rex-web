@@ -294,6 +294,81 @@ describe('scroll slide', () => {
   });
 });
 
+describe('ghostty-web next renderView compatibility', () => {
+  test('tracks cursor trail and returns painted range when renderer unwraps getRenderView()', () => {
+    const calls: Calls = [];
+    const ctx = makeCtx(calls);
+    const overlay = {
+      className: '',
+      width: 0,
+      height: 0,
+      style: {} as Record<string, string>,
+      setAttribute() {},
+      getContext: () => ctx,
+      remove() {},
+    };
+    (globalThis as any).document = { createElement: () => overlay };
+    (globalThis as any).requestAnimationFrame = (cb: (t: number) => void) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    (globalThis as any).cancelAnimationFrame = () => {};
+
+    const termCanvas = { width: 200, height: 100, style: { width: '200px', height: '100px' } };
+    const state = {
+      cursor: { x: 2, y: 3, visible: true },
+      lines: Array.from({ length: ROWS }, (_, y) => row(y)),
+      held: false,
+      painted: undefined as { start: number; end: number } | undefined,
+    };
+    const renderView = {
+      isRowDirty: () => false,
+      clearDirty: () => {},
+    };
+    const wasm = {
+      getCursor: () => state.cursor,
+      getLine: (y: number) => state.lines[y],
+      isRowDirty: () => false,
+      clearDirty: () => {
+        throw new Error('renderer should call renderView.clearDirty, not wasm.clearDirty');
+      },
+      getRenderView: () => renderView,
+      getPresentation: () => (state.held ? renderView : wasm),
+      isPresentationHeld: () => state.held,
+    };
+    const renderer: any = {
+      render: () => {
+        renderView.clearDirty();
+        return state.painted;
+      },
+      getCanvas: () => termCanvas,
+      theme: { background: '#000000', cursor: '#ffffff' },
+    };
+    const term: any = { renderer, cols: COLS, rows: ROWS, getViewportY: () => 0 };
+    const fx = installTerminalFx(term, { appendChild() {} } as any, { enabled: () => true });
+
+    // Baseline forced render
+    state.painted = { start: 0, end: ROWS - 1 };
+    expect(renderer.render(wasm, true, 0, term)).toEqual({ start: 0, end: ROWS - 1 });
+
+    // Incremental cursor move: return value is preserved AND trail starts
+    state.cursor = { x: 6, y: 3, visible: true };
+    state.painted = { start: 3, end: 3 };
+    expect(renderer.render(wasm, false, 0, term)).toEqual({ start: 3, end: 3 });
+    expect(rafQueue.length).toBe(1);
+    flushFrames(performance.now(), 2, 16);
+    expect(calls).toContain('fill');
+
+    // Native DEC 2026 sync-output: fx.scanOutput BSU does NOT swallow origRender
+    fx.scanOutput(new TextEncoder().encode('\x1b[?2026h'));
+    state.held = true;
+    state.painted = { start: 3, end: 3 };
+    expect(renderer.render(wasm, false, 0, term)).toEqual({ start: 3, end: 3 });
+
+    fx.dispose();
+  });
+});
+
 describe('lifecycle', () => {
   test('dispose restores the original render and removes the overlay', () => {
     const t = setup();
