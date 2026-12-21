@@ -1,0 +1,39 @@
+{
+  "http_host": "127.0.0.1",
+  "http_port": 8090,
+  "username": "admin",
+  "password_hash": "",
+  "api_token": "",
+  "session_secret": "",
+  "lan_bypass": false,
+  "allowed_origins": [],
+  "hosts": [
+    {
+      "id": "local-host",
+      "label": "My Desktop",
+      "icon": "desktop",
+      "platform": "windows",
+      "transport": "local",
+      "endpoint": "auto",
+      "notes": "Local Rex Server on this machine (auto-detected via rex whoami)"
+    },
+    {
+      "id": "linux-box",
+      "label": "Linux Server",
+      "icon": "laptop",
+      "platform": "linux",
+      "transport": "ssh",
+      "endpoint": "ssh://user@100.64.0.10",
+      "notes": "Remote Linux machine over Tailscale (SSH or ws/wss Tailnet URL)"
+    },
+    {
+      "id": "mac-laptop",
+      "label": "Mac Laptop",
+      "icon": "laptop",
+      "platform": "macos",
+      "transport": "ssh",
+      "endpoint": "ssh://user@100.64.0.11",
+      "notes": "Remote macOS machine over Tailscale (SSH or ws/wss Tailnet URL)"
+    }
+  ]
+}

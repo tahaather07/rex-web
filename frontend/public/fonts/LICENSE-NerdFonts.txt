@@ -1,0 +1,4 @@
+SymbolsNerdFontMono-Regular.woff2 is the "Symbols Only" font from the Nerd Fonts project
+(https://github.com/ryanoasis/nerd-fonts, v3.2.1), converted from TTF to WOFF2 without changes.
+Nerd Fonts is MIT licensed; the bundled icon sets carry their own permissive licenses
+(see https://github.com/ryanoasis/nerd-fonts/blob/master/LICENSE and the project's font-patcher docs).

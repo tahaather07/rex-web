@@ -1,0 +1,14 @@
+node_modules/
+frontend/dist/
+frontend/.vite/
+backend/config.json
+backend/clipboard_history.json
+backend/.clipboard_history_*.tmp
+backend/__pycache__/
+*.pyc
+.DS_Store
+._*
+.vercel/
+*.tsbuildinfo
+.env
+.env.local

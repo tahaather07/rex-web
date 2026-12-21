@@ -1,0 +1,8 @@
+{
+  "auth_mode": "tailscale",
+  "http_host": "127.0.0.1",
+  "http_port": 8090,
+  "allowed_logins": ["you@example.com"],
+  "allowed_hosts": ["rex-gateway.<tailnet>.ts.net"],
+  "hosts": []
+}
