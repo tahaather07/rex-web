@@ -856,6 +856,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
           const nextCols = Math.max(2, Math.floor(cols));
           const nextRows = Math.max(2, Math.floor(rows));
+          lastRequestedCols = nextCols;
+          lastRequestedRows = nextRows;
           const changed = term.cols !== nextCols || term.rows !== nextRows;
           if (changed) {
             if (predictorRef.current.hasPending()) {
@@ -906,6 +908,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         const requestServerResize = (claimOwner = false) => {
           if (disposed || !isHydrated || !latestRef.current.visible) return;
           if (container.clientWidth < 10 || container.clientHeight < 10) return;
+          // Never steal PTY ownership or push a resize from a background/unfocused browser tab
+          // (otherwise two clients viewing the same session ping-pong SIGWINCH on every pane click).
+          const docVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+          const docFocused = typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus();
+          if (!docVisible || (!claimOwner && !docFocused)) return;
 
           let proposed: { cols: number; rows: number } | undefined;
           try {
@@ -918,10 +925,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           const cols = Math.max(2, Math.floor(proposed.cols));
           const rows = Math.max(2, Math.floor(proposed.rows));
 
-          // Server is already at these dimensions; skip redundant resize unless claiming ownership
-          if (cols === term.cols && rows === term.rows && !claimOwner) {
+          // Server is already at these exact dimensions: never send a redundant resizeTerminal
+          // (which would trigger an unnecessary SIGWINCH / TUI redraw). If explicitly claiming
+          // ownership via local user interaction, only send ownBlock.
+          if (cols === term.cols && rows === term.rows) {
             lastRequestedCols = cols;
             lastRequestedRows = rows;
+            if (claimOwner && docFocused) {
+              void control.ownBlock(sessionId, block.block_id).catch(() => {});
+            }
             return;
           }
 
@@ -935,11 +947,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
           if (resizeTimer !== null) window.clearTimeout(resizeTimer);
           resizeTimer = window.setTimeout(() => {
-            const shouldOwn = pendingClaimOwner || latestRef.current.focused;
+            const shouldOwn = pendingClaimOwner;
             pendingClaimOwner = false;
             resizeTimer = null;
             if (disposed || !latestRef.current.visible) return;
-            if (shouldOwn) {
+            if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+            if (!shouldOwn && typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+              return;
+            }
+            if (cols === term.cols && rows === term.rows) {
+              if (shouldOwn) {
+                void control.ownBlock(sessionId, block.block_id).catch(() => {});
+              }
+              return;
+            }
+            if (shouldOwn || latestRef.current.focused) {
               void control.ownBlock(sessionId, block.block_id).catch(() => {});
             }
             void control.resizeTerminal(sessionId, block.block_id, cols, rows).catch((err) => {
@@ -1047,7 +1069,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 if (term.renderer && term.wasmTerm) {
                   term.renderer.render(term.wasmTerm, true, term.viewportY, term);
                 }
-                requestServerResize(latestRef.current.focused);
+                requestServerResize(false);
               };
               if (vt) {
                 term.write(vt, finishHydration);
@@ -1219,7 +1241,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             mobileInputRef.current?.focus();
           }
           if (hydratedRef.current) {
-            requestServerResizeRef.current?.(latestRef.current.focused);
+            requestServerResizeRef.current?.(false);
           }
         } catch {
           // ignore
@@ -1251,15 +1273,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     applyTheme(buildGhosttyTheme(theme, focused, targetBg, targetCursor));
   }, [theme, focused]);
 
-  // Focus Ghostty terminal when pane becomes focused on desktop (only when visible)
-  // and claim ownership / sync grid size with Rex server when hydrated
+  // Focus Ghostty terminal input when pane becomes focused on desktop (only when visible & window focused).
+  // Do NOT call requestServerResize(true) here: `focused` flips on ALL connected clients when the
+  // server broadcasts focused_block_id, so claiming ownership from this effect causes multi-client
+  // resize ping-pong. Local clicks/taps/typing claim ownership explicitly instead.
   useEffect(() => {
     if (!visible || !focused) return;
-    if (window.innerWidth >= 768) {
+    if (
+      window.innerWidth >= 768 &&
+      (typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus())
+    ) {
       mobileInputRef.current?.focus();
-    }
-    if (hydratedRef.current) {
-      requestServerResizeRef.current?.(true);
     }
   }, [focused, visible]);
 
@@ -1317,9 +1341,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       className={`rex-pane ${focused ? 'focused' : ''}${isDragOver ? ' drag-over' : ''}`}
       onMouseDown={() => {
         if (!focused) onFocus();
+        if (hydratedRef.current) {
+          requestServerResizeRef.current?.(true);
+        }
       }}
       onTouchStart={() => {
         if (!focused) onFocus();
+        if (hydratedRef.current) {
+          requestServerResizeRef.current?.(true);
+        }
       }}
       onCopyCapture={() => {
         const sel = termRef.current?.getSelection?.() || window.getSelection()?.toString() || '';
