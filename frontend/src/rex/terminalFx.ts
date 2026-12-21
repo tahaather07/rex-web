@@ -32,7 +32,9 @@ export interface TerminalFx {
   /** Mark the next forced render as a local-echo repaint so cursor trails stay continuous. */
   noteInlineEcho(): void;
   /** Snapshot the current canvas before a grid resize so half-erased SIGWINCH frames stay hidden. */
-  holdResizeSnapshot(): void;
+  holdResizeSnapshot(live?: boolean): void;
+  /** True once the last resize has finished redrawing and dissolving (paces live drag resizes). */
+  isResizeSettled(): boolean;
   /** Note PTY output arriving during a resize hold so we wait for the TUI redraw to settle. */
   noteResizeOutput(): void;
   /** Immediately clear any active resize snapshot hold (e.g. on user keypress). */
@@ -107,6 +109,8 @@ const RESIZE_HOLD_IDLE_MS = 135;
 const RESIZE_HOLD_MAX_MS = 450;
 /** Dissolve from the pre-resize image into the reflowed one; a hard cut reads as a full-pane flash. */
 const RESIZE_FADE_MS = 160;
+/** Shorter dissolve between the steps of a live divider drag. */
+const RESIZE_FADE_LIVE_MS = 80;
 const MAX_TRAILS = 6;
 const TRAIL_ALPHA = 0.32;
 const MAX_JUMP_COLS = 60;
@@ -138,6 +142,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       noteUserScroll() {},
       noteInlineEcho() {},
       holdResizeSnapshot() {},
+      isResizeSettled: () => true,
       noteResizeOutput() {},
       releaseResizeHold() {},
       scanOutput() {},
@@ -184,6 +189,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
   let resizeHoldPreNonBlank = 0;
   let resizeHoldTimer: number | null = null;
   let resizeFadeStartedAt: number | null = null;
+  let resizeFadeMs = RESIZE_FADE_MS;
 
   const enabled = (): boolean => {
     try {
@@ -443,7 +449,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       }
     }
     if (resizeFadeStartedAt !== null) {
-      const p = (now - resizeFadeStartedAt) / RESIZE_FADE_MS;
+      const p = (now - resizeFadeStartedAt) / resizeFadeMs;
       if (p >= 1) {
         resizeFadeStartedAt = null;
       } else {
@@ -619,7 +625,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     }, delay) as unknown as number;
   };
 
-  const holdResizeSnapshot = () => {
+  const holdResizeSnapshot = (live = false) => {
     if (disposed || !ctx) return;
     if (termCanvas.width <= 0 || termCanvas.height <= 0) return;
     try {
@@ -634,6 +640,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       snapCtx.drawImage(termCanvas, 0, 0);
       const now = performance.now();
       resizeHoldActive = true;
+      resizeFadeMs = live ? RESIZE_FADE_LIVE_MS : RESIZE_FADE_MS;
       resizeFadeStartedAt = null;
       resizeHoldStartedAt = now;
       resizeHoldPreNonBlank = countNonBlankRows(lastWasm);
@@ -829,6 +836,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       nextForceIsInlineEcho = true;
     },
     holdResizeSnapshot,
+    isResizeSettled: () => !resizeHoldActive && resizeFadeStartedAt === null,
     noteResizeOutput,
     releaseResizeHold,
     scanOutput(bytes) {

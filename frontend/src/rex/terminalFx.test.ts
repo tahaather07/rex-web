@@ -387,10 +387,13 @@ describe('post-resize snapshot hold', () => {
     t.fx.holdResizeSnapshot();
     const end = performance.now() + 1000; // past the hard cap, so the hold is over
     const before = t.calls.length;
+    expect(t.fx.isResizeSettled()).toBe(false);
     flushFrames(end, 1);
     flushFrames(end + 80, 1);
+    expect(t.fx.isResizeSettled()).toBe(false);
     expect(t.calls.length).toBeGreaterThan(before); // still blending mid-fade
     flushFrames(end + 200, 1);
+    expect(t.fx.isResizeSettled()).toBe(true);
     const done = t.calls.length;
     flushFrames(end + 216, 3);
     expect(t.calls.length).toBe(done); // and then it stops

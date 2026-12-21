@@ -297,6 +297,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const hydratedRef = useRef(false);
   const pinnedUpRef = useRef(false);
   const jumpToLatestRef = useRef<(() => void) | null>(null);
+  const liveResizeStepRef = useRef<(() => void) | null>(null);
   const requestServerResizeRef = useRef<((claimOwner?: boolean, immediate?: boolean) => void) | null>(null);
   const applyThemeRef = useRef<((nextTheme: ITheme) => void) | null>(null);
   const echoClearTimerRef = useRef<number | null>(null);
@@ -898,7 +899,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               clearInlineEcho();
             }
             if (hydratedRef.current && latestRef.current.visible) {
-              fx.holdResizeSnapshot();
+              fx.holdResizeSnapshot(latestRef.current.isResizing);
             }
             try {
               // ghostty-web's term.write() feeds wasmTerm synchronously, so applying
@@ -991,6 +992,33 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         };
 
         requestServerResizeRef.current = requestServerResize;
+
+        // Live reflow while a divider is dragged. Self-paced: the next size goes out only after the
+        // server applied the previous one and the app finished redrawing it, so slow TUIs are never
+        // flooded with SIGWINCH while fast shells keep up with the pointer.
+        let liveSentAt = Number.NEGATIVE_INFINITY;
+        liveResizeStepRef.current = () => {
+          if (disposed || !isHydrated || !latestRef.current.visible || !latestRef.current.isResizing) return;
+          if (container.clientWidth < 10 || container.clientHeight < 10) return;
+          const now = performance.now();
+          const inFlight = lastRequestedCols !== term.cols || lastRequestedRows !== term.rows;
+          if ((inFlight && now - liveSentAt < 600) || !fx.isResizeSettled()) return;
+          let proposed: { cols: number; rows: number } | undefined;
+          try {
+            proposed = fit.proposeDimensions();
+          } catch {
+            return;
+          }
+          if (!proposed) return;
+          const cols = Math.max(2, Math.floor(proposed.cols));
+          const rows = Math.max(2, Math.floor(proposed.rows));
+          if (cols === term.cols && rows === term.rows) return;
+          lastRequestedCols = cols;
+          lastRequestedRows = rows;
+          liveSentAt = now;
+          void control.ownBlock(sessionId, block.block_id).catch(() => {});
+          void control.resizeTerminal(sessionId, block.block_id, cols, rows).catch(() => {});
+        };
 
         // Remeasure once JetBrains Mono finishes loading via Web Fonts
         if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -1180,6 +1208,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           scrollDisposable.dispose();
           bufferChangeDisposable.dispose();
           requestServerResizeRef.current = null;
+          liveResizeStepRef.current = null;
           applyThemeRef.current = null;
           hydratedRef.current = false;
           pinnedUpRef.current = false;
@@ -1246,7 +1275,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     const container = containerRef.current;
     if (isResizing) {
       container?.classList.add('rex-resize-lock');
-      return;
+      const live = window.setInterval(() => liveResizeStepRef.current?.(), 40);
+      return () => window.clearInterval(live);
     }
     if (wasResizing && !isResizing) {
       let releaseTimer: number | null = null;
