@@ -46,6 +46,7 @@ export function firstBlockId(node: LayoutNode): string | null {
 export function computeLayout(
   root: LayoutNode,
   gutter: number = GUTTER_PX,
+  ratioOverrides?: Record<string, number>,
 ): { panes: PanePlacement[]; dividers: DividerPlacement[] } {
   const panes: PanePlacement[] = [];
   const dividers: DividerPlacement[] = [];
@@ -57,7 +58,14 @@ export function computeLayout(
     }
     const split = node.split;
     if (!split) return;
-    const ratio = Math.min(0.97, Math.max(0.03, split.ratio));
+    const b = firstBlockId(split.before);
+    const a = firstBlockId(split.after);
+    const overrideKey = b && a ? `${b}|${a}` : null;
+    const rawRatio =
+      overrideKey && ratioOverrides && overrideKey in ratioOverrides
+        ? ratioOverrides[overrideKey]
+        : split.ratio;
+    const ratio = Math.min(0.97, Math.max(0.03, rawRatio));
     const horizontal = split.direction === 'horizontal';
 
     if (horizontal) {
@@ -67,8 +75,6 @@ export function computeLayout(
       const before: PaneRect = { x: rect.x, y: rect.y, w: bw, h: rect.h };
       const bar: PaneRect = { x: add(rect.x, bw), y: rect.y, w: len(0, gutter), h: rect.h };
       const after: PaneRect = { x: add(add(rect.x, bw), len(0, gutter)), y: rect.y, w: aw, h: rect.h };
-      const b = firstBlockId(split.before);
-      const a = firstBlockId(split.after);
       if (b && a) dividers.push({ direction: 'horizontal', beforeBlockId: b, afterBlockId: a, rect: bar, parent: rect });
       walk(split.before, before);
       walk(split.after, after);
@@ -79,8 +85,6 @@ export function computeLayout(
       const before: PaneRect = { x: rect.x, y: rect.y, w: rect.w, h: bh };
       const bar: PaneRect = { x: rect.x, y: add(rect.y, bh), w: rect.w, h: len(0, gutter) };
       const after: PaneRect = { x: rect.x, y: add(add(rect.y, bh), len(0, gutter)), w: rect.w, h: ah };
-      const b = firstBlockId(split.before);
-      const a = firstBlockId(split.after);
       if (b && a) dividers.push({ direction: 'vertical', beforeBlockId: b, afterBlockId: a, rect: bar, parent: rect });
       walk(split.before, before);
       walk(split.after, after);

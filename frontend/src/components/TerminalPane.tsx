@@ -78,6 +78,7 @@ interface TerminalPaneProps {
   directEndpoint?: string;
   hideHeader?: boolean;
   isFloating?: boolean;
+  isResizing?: boolean;
   canSwap?: boolean;
   modifierLatchRef?: { readonly current: ModifierLatchLike };
   onConsumeModifiers?: () => void;
@@ -266,6 +267,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   directEndpoint,
   hideHeader = false,
   isFloating = false,
+  isResizing = false,
   canSwap = false,
   modifierLatchRef,
   onConsumeModifiers,
@@ -295,7 +297,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const hydratedRef = useRef(false);
   const pinnedUpRef = useRef(false);
   const jumpToLatestRef = useRef<(() => void) | null>(null);
-  const requestServerResizeRef = useRef<((claimOwner?: boolean) => void) | null>(null);
+  const requestServerResizeRef = useRef<((claimOwner?: boolean, immediate?: boolean) => void) | null>(null);
   const applyThemeRef = useRef<((nextTheme: ITheme) => void) | null>(null);
   const echoClearTimerRef = useRef<number | null>(null);
   const echoUnderlineTimerRef = useRef<number | null>(null);
@@ -315,8 +317,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onUploadStatusRef.current = onUploadStatus;
 
   // Keep latest props available inside Ghostty handlers without remounting
-  const latestRef = useRef({ rttMs, localEchoMode, meta, focused, visible, theme, fontSize });
-  latestRef.current = { rttMs, localEchoMode, meta, focused, visible, theme, fontSize };
+  const latestRef = useRef({ rttMs, localEchoMode, meta, focused, visible, theme, fontSize, isResizing });
+  latestRef.current = { rttMs, localEchoMode, meta, focused, visible, theme, fontSize, isResizing };
 
   // Track rendered Ghostty surface colors for smooth focus crossfading
   const renderedSurfaceRef = useRef<{
@@ -890,49 +892,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               predictorRef.current.reset();
               clearInlineEcho();
             }
-            // FLIP: remember where each canvas is drawn so the grid change glides smoothly
-            // from its previous visual bounds instead of popping abruptly.
-            const flipStyle = getAnimationStyle();
-            const canvases =
-              flipStyle === 'off' || !hydratedRef.current
-                ? []
-                : Array.from(container.querySelectorAll('canvas'));
-            const firstRects = canvases.map((c) => {
-              c.getAnimations().forEach((a) => a.cancel());
-              return c.getBoundingClientRect();
-            });
             try {
               // ghostty-web's term.write() feeds wasmTerm synchronously, so applying
               // term.resize() synchronously here executes at the exact in-band byte
               // boundary between pre-resize and post-resize PTY output (and triggers
-              // its own full render internally).
+              // its own full render internally). Keep monospace glyphs 1:1 crisp without
+              // non-uniform CSS scale warping.
               runProgrammaticTerm(() => term.resize(nextCols, nextRows));
             } catch {
               return;
             }
-            canvases.forEach((c, i) => {
-              const a = firstRects[i];
-              const b = c.getBoundingClientRect();
-              if (a.width < 4 || a.height < 4 || b.width < 4 || b.height < 4) return;
-              const sx = a.width / b.width;
-              const sy = a.height / b.height;
-              if (Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) return;
-              c.animate(
-                [
-                  { transformOrigin: 'top left', transform: `scale(${sx}, ${sy})` },
-                  { transformOrigin: 'top left', transform: 'scale(1, 1)' },
-                ],
-                {
-                  duration: flipStyle === 'snappy' ? 140 : 220,
-                  easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
-                },
-              );
-            });
           }
         };
 
-        const requestServerResize = (claimOwner = false) => {
+        const requestServerResize = (claimOwner = false, immediate = false) => {
           if (disposed || !isHydrated || !latestRef.current.visible) return;
+          if (!claimOwner && latestRef.current.isResizing) return;
           if (container.clientWidth < 10 || container.clientHeight < 10) return;
           // Never steal PTY ownership or push a resize from a background/unfocused browser tab
           // (otherwise two clients viewing the same session ping-pong SIGWINCH on every pane click).
@@ -971,12 +946,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           lastRequestedRows = rows;
           pendingClaimOwner = pendingClaimOwner || claimOwner;
 
-          if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-          resizeTimer = window.setTimeout(() => {
+          const sendResize = () => {
             const shouldOwn = pendingClaimOwner;
             pendingClaimOwner = false;
             resizeTimer = null;
             if (disposed || !latestRef.current.visible) return;
+            if (!shouldOwn && latestRef.current.isResizing) return;
             if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
             if (!shouldOwn && typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) {
               return;
@@ -993,7 +968,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             void control.resizeTerminal(sessionId, block.block_id, cols, rows).catch((err) => {
               console.warn('[rex] terminal.resize rejected', { cols, rows, err });
             });
-          }, 60);
+          };
+
+          if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+          if (immediate) {
+            sendResize();
+          } else {
+            resizeTimer = window.setTimeout(sendResize, 60);
+          }
         };
 
         requestServerResizeRef.current = requestServerResize;
@@ -1014,16 +996,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         let roRaf: number | null = null;
         let roDebounceTimer: number | null = null;
         const scheduleObservedResize = () => {
-          if (disposed) return;
+          if (disposed || latestRef.current.isResizing) return;
           if (roRaf !== null) cancelAnimationFrame(roRaf);
           roRaf = requestAnimationFrame(() => {
             roRaf = null;
-            if (disposed) return;
+            if (disposed || latestRef.current.isResizing) return;
             if (roDebounceTimer !== null) window.clearTimeout(roDebounceTimer);
+            // Trailing-edge debounce so slow window/sidebar resizes emit ONE clean SIGWINCH
+            // once motion settles instead of starving TUIs with repeated mid-drag redraws.
             roDebounceTimer = window.setTimeout(() => {
               roDebounceTimer = null;
-              if (!disposed) requestServerResize(false);
-            }, 90);
+              if (!disposed && !latestRef.current.isResizing) requestServerResize(false, true);
+            }, 180);
           });
         };
 
@@ -1238,6 +1222,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     }
   }, [fontSize]);
+
+  // Flush one clean PTY resize the instant a split/floating divider drag finishes.
+  const prevResizingRef = useRef(isResizing);
+  useEffect(() => {
+    const wasResizing = prevResizingRef.current;
+    prevResizingRef.current = isResizing;
+    if (wasResizing && !isResizing && hydratedRef.current && latestRef.current.visible) {
+      requestServerResizeRef.current?.(true, true);
+    }
+  }, [isResizing]);
 
   // Crisp repaint & server-authoritative resize request when a cached tab becomes visible
   const prevVisibleRef = useRef(visible);

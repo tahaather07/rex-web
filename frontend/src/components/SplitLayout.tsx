@@ -96,6 +96,7 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
+  const [dragRatios, setDragRatios] = useState<Record<string, number>>({});
   const [, forceTick] = useState(0);
   // Panes that just left the layout stay mounted for a moment so they can animate out.
   const ghostsRef = useRef<Map<string, Ghost>>(new Map());
@@ -107,7 +108,7 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
   const floatingLayers = !isMobile
     ? (windowView.layers || []).filter((l) => l.kind === 'floating' && (l.blocks?.length ?? 0) > 0)
     : [];
-  const layout = !isMobile && tiledLayer?.layout ? computeLayout(tiledLayer.layout) : null;
+  const layout = !isMobile && tiledLayer?.layout ? computeLayout(tiledLayer.layout, GUTTER_PX, dragRatios) : null;
 
   // Desktop placements: tiled layout, or the focused block alone when the server sent no layout tree.
   const placements: Array<{ blockId: string; rect: PaneRect }> = layout
@@ -150,6 +151,7 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
         directEndpoint={directEndpoint}
         hideHeader={opts.hideHeader ?? false}
         isFloating={opts.isFloating ?? false}
+        isResizing={Boolean(draggingKey)}
         canSwap={Boolean(nextSwapId)}
         modifierLatchRef={modifierLatchRef}
         onConsumeModifiers={onConsumeModifiers}
@@ -225,21 +227,66 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
       document.body.style.cursor = horizontal ? 'col-resize' : 'row-resize';
       document.body.style.userSelect = 'none';
 
+      let lastRatio: number | null = null;
+      let lastSentAt = 0;
+      let rafId: number | null = null;
+
       const onMove = (ev: MouseEvent) => {
         const offset = horizontal
           ? ev.clientX - stageRect.left - parent.x
           : ev.clientY - stageRect.top - parent.y;
         const size = horizontal ? parent.w : parent.h;
-        void control
-          .resizePane(sessionId, d.direction, d.beforeBlockId, d.afterBlockId, pointerToRatio(offset, size))
-          .catch(() => {});
+        const ratio = pointerToRatio(offset, size);
+        lastRatio = ratio;
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (lastRatio !== null) {
+              const r = lastRatio;
+              setDragRatios((prev) => (prev[key] === r ? prev : { ...prev, [key]: r }));
+            }
+          });
+        }
+        // Throttle server layout persistence during drag while local layout tracks at 60/120fps.
+        const now = performance.now();
+        if (now - lastSentAt >= 120) {
+          lastSentAt = now;
+          void control
+            .resizePane(sessionId, d.direction, d.beforeBlockId, d.afterBlockId, ratio)
+            .catch(() => {});
+        }
       };
       const onUp = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        const finalRatio = lastRatio;
         setDraggingKey(null);
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevUserSelect;
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
+        if (finalRatio !== null) {
+          void control
+            .resizePane(sessionId, d.direction, d.beforeBlockId, d.afterBlockId, finalRatio)
+            .catch(() => {})
+            .finally(() => {
+              setDragRatios((prev) => {
+                if (!(key in prev)) return prev;
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+            });
+        } else {
+          setDragRatios((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        }
       };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
