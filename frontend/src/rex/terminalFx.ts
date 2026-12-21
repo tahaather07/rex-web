@@ -102,9 +102,11 @@ const TRAIL_LAG_MS = 190;
 const SCROLL_TAU_MS = 55;
 const SCROLL_GATE_MS = 450;
 const SYNC_HOLD_MAX_MS = 64;
-const RESIZE_HOLD_QUIET_MS = 115;
+const RESIZE_HOLD_QUIET_MS = 60;
 const RESIZE_HOLD_IDLE_MS = 135;
 const RESIZE_HOLD_MAX_MS = 450;
+/** Dissolve from the pre-resize image into the reflowed one; a hard cut reads as a full-pane flash. */
+const RESIZE_FADE_MS = 160;
 const MAX_TRAILS = 6;
 const TRAIL_ALPHA = 0.32;
 const MAX_JUMP_COLS = 60;
@@ -181,6 +183,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
   let resizeHoldReleaseAt = 0;
   let resizeHoldPreNonBlank = 0;
   let resizeHoldTimer: number | null = null;
+  let resizeFadeStartedAt: number | null = null;
 
   const enabled = (): boolean => {
     try {
@@ -401,6 +404,25 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
   const themeBg = (): string => renderer.theme?.background ?? '#000000';
   const themeCursor = (): string => renderer.theme?.cursor ?? '#ffffff';
 
+  const paintSnapshot = (alpha: number) => {
+    if (!ctx || !snapCanvas) return;
+    const w = snapCanvas.width;
+    const h = snapCanvas.height;
+    ctx.globalAlpha = alpha;
+    // Cover only the area outside the snapshot, so no pixel is blended twice while fading.
+    ctx.fillStyle = themeBg();
+    if (overlay.width > w) ctx.fillRect(w, 0, overlay.width - w, overlay.height);
+    if (overlay.height > h) ctx.fillRect(0, h, Math.min(w, overlay.width), overlay.height - h);
+    ctx.drawImage(snapCanvas, 0, 0);
+    ctx.globalAlpha = 1;
+  };
+
+  const beginResizeFade = (now: number) => {
+    clearResizeHoldTimer();
+    resizeHoldActive = false;
+    resizeFadeStartedAt = enabled() ? now : null;
+  };
+
   const draw = (now: number): boolean => {
     if (!ctx) return false;
     syncOverlaySize();
@@ -414,16 +436,19 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       const readyByTime = now >= resizeHoldReleaseAt;
       const looksErased = !hitMax && readyByTime && isScreenMidErase();
       if (hitMax || (readyByTime && !looksErased)) {
-        resizeHoldActive = false;
-        if (resizeHoldTimer !== null) {
-          clearTimeout(resizeHoldTimer);
-          resizeHoldTimer = null;
-        }
+        beginResizeFade(now);
       } else {
-        ctx.fillStyle = themeBg();
-        ctx.fillRect(0, 0, overlay.width, overlay.height);
-        ctx.drawImage(snapCanvas, 0, 0);
+        paintSnapshot(1);
         return true;
+      }
+    }
+    if (resizeFadeStartedAt !== null) {
+      const p = (now - resizeFadeStartedAt) / RESIZE_FADE_MS;
+      if (p >= 1) {
+        resizeFadeStartedAt = null;
+      } else {
+        paintSnapshot(1 - easeOutCubic(p));
+        active = true;
       }
     }
 
@@ -564,8 +589,9 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
 
   const releaseResizeHold = () => {
     clearResizeHoldTimer();
-    if (!resizeHoldActive) return;
+    if (!resizeHoldActive && resizeFadeStartedAt === null) return;
     resizeHoldActive = false;
+    resizeFadeStartedAt = null;
     if (ctx && !disposed) {
       syncOverlaySize();
       ctx.clearRect(0, 0, overlay.width, overlay.height);
@@ -588,7 +614,8 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
         scheduleResizeHoldRelease(t);
         return;
       }
-      releaseResizeHold();
+      beginResizeFade(t);
+      kick(); // the next frame paints the fade, or clears the overlay when animations are off
     }, delay) as unknown as number;
   };
 
@@ -607,14 +634,13 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       snapCtx.drawImage(termCanvas, 0, 0);
       const now = performance.now();
       resizeHoldActive = true;
+      resizeFadeStartedAt = null;
       resizeHoldStartedAt = now;
       resizeHoldPreNonBlank = countNonBlankRows(lastWasm);
       resizeHoldReleaseAt = now + RESIZE_HOLD_IDLE_MS;
       // Paint immediately onto the overlay before term.resize() mutates termCanvas.
       syncOverlaySize();
-      ctx.fillStyle = themeBg();
-      ctx.fillRect(0, 0, overlay.width, overlay.height);
-      ctx.drawImage(snapCanvas, 0, 0);
+      paintSnapshot(1);
       scheduleResizeHoldRelease(now);
       kick();
     } catch {
@@ -628,7 +654,8 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     const maxAt = resizeHoldStartedAt + RESIZE_HOLD_MAX_MS;
     resizeHoldReleaseAt = Math.min(maxAt, now + RESIZE_HOLD_QUIET_MS);
     if (now >= maxAt) {
-      releaseResizeHold();
+      beginResizeFade(now);
+      kick();
       return;
     }
     scheduleResizeHoldRelease(now);
