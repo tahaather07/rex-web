@@ -43,6 +43,14 @@ export function firstBlockId(node: LayoutNode): string | null {
   return null;
 }
 
+export function findSplitRatio(root: LayoutNode | null | undefined, key: string): number | null {
+  if (!root || !root.split) return null;
+  const b = firstBlockId(root.split.before);
+  const a = firstBlockId(root.split.after);
+  if (b && a && `${b}|${a}` === key) return root.split.ratio;
+  return findSplitRatio(root.split.before, key) ?? findSplitRatio(root.split.after, key);
+}
+
 export function computeLayout(
   root: LayoutNode,
   gutter: number = GUTTER_PX,

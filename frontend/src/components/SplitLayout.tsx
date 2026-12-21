@@ -5,6 +5,7 @@ import {
   FULL_RECT,
   GUTTER_PX,
   computeLayout,
+  findSplitRatio,
   pointerToRatio,
   rectToStyle,
   resolveRect,
@@ -97,6 +98,7 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [dragRatios, setDragRatios] = useState<Record<string, number>>({});
+  const dragCleanupTimersRef = useRef<Map<string, number>>(new Map());
   const [, forceTick] = useState(0);
   // Panes that just left the layout stay mounted for a moment so they can animate out.
   const ghostsRef = useRef<Map<string, Ghost>>(new Map());
@@ -212,6 +214,47 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
     return () => window.clearTimeout(t);
   }, [hasGhosts]);
 
+  // Drop settled drag ratio overrides only once the server's session.view reflects the final
+  // ratio (avoiding a 1-2 frame snap-back to the stale throttled ratio right after mouseup).
+  useEffect(() => {
+    if (draggingKey) return;
+    const keys = Object.keys(dragRatios);
+    if (keys.length === 0) return;
+    const layoutRoot = tiledLayer?.layout;
+    const matched: string[] = [];
+    for (const k of keys) {
+      const serverRatio = findSplitRatio(layoutRoot, k);
+      if (serverRatio === null || Math.abs(serverRatio - dragRatios[k]) < 0.005) {
+        matched.push(k);
+      }
+    }
+    if (matched.length === 0) return;
+    setDragRatios((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const k of matched) {
+        if (k in next) {
+          delete next[k];
+          changed = true;
+        }
+        const timer = dragCleanupTimersRef.current.get(k);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          dragCleanupTimersRef.current.delete(k);
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [draggingKey, dragRatios, tiledLayer?.layout]);
+
+  useEffect(() => {
+    const timers = dragCleanupTimersRef.current;
+    return () => {
+      timers.forEach((t) => window.clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
   const startDrag = useCallback(
     (d: DividerPlacement, key: string) => (e: React.MouseEvent) => {
       e.preventDefault();
@@ -220,6 +263,12 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
       const stageRect = stage.getBoundingClientRect();
       const parent = resolveRect(d.parent, stageRect.width, stageRect.height);
       const horizontal = d.direction === 'horizontal';
+
+      const prevTimer = dragCleanupTimersRef.current.get(key);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+        dragCleanupTimersRef.current.delete(key);
+      }
 
       setDraggingKey(key);
       const prevCursor = document.body.style.cursor;
@@ -262,6 +311,9 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
           rafId = null;
         }
         const finalRatio = lastRatio;
+        if (finalRatio !== null) {
+          setDragRatios((prev) => (prev[key] === finalRatio ? prev : { ...prev, [key]: finalRatio }));
+        }
         setDraggingKey(null);
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevUserSelect;
@@ -270,15 +322,18 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
         if (finalRatio !== null) {
           void control
             .resizePane(sessionId, d.direction, d.beforeBlockId, d.afterBlockId, finalRatio)
-            .catch(() => {})
-            .finally(() => {
-              setDragRatios((prev) => {
-                if (!(key in prev)) return prev;
-                const next = { ...prev };
-                delete next[key];
-                return next;
-              });
+            .catch(() => {});
+          // Safety fallback: clear override if server never echoes matching ratio within 800ms.
+          const fallback = window.setTimeout(() => {
+            dragCleanupTimersRef.current.delete(key);
+            setDragRatios((prev) => {
+              if (!(key in prev)) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
             });
+          }, 800);
+          dragCleanupTimersRef.current.set(key, fallback);
         } else {
           setDragRatios((prev) => {
             if (!(key in prev)) return prev;
@@ -361,9 +416,11 @@ export const SplitLayout: React.FC<SplitLayoutProps> = ({
   const visibleFloats = floatingLayers.filter((l) => l.state !== 'minimized');
   const minimizedFloats = floatingLayers.filter((l) => l.state === 'minimized');
 
+  const hasActiveOrSettlingDrag = Boolean(draggingKey) || Object.keys(dragRatios).length > 0;
+
   return (
     <div className="rex-workspace-stage">
-      <div ref={stageRef} className={`rex-flat-stage${draggingKey ? ' dragging' : ''}`}>
+      <div ref={stageRef} className={`rex-flat-stage${hasActiveOrSettlingDrag ? ' dragging' : ''}`}>
         {slots.map((sl) => {
           const hiddenByZoom = Boolean(zoomed) && sl.id !== zoomed && !sl.ghost;
           return (

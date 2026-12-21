@@ -891,9 +891,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           const nextRows = Math.max(2, Math.floor(rows));
           lastRequestedCols = nextCols;
           lastRequestedRows = nextRows;
-          if (!latestRef.current.isResizing) {
-            clearResizeLock();
-          }
           const changed = term.cols !== nextCols || term.rows !== nextRows;
           if (changed) {
             if (predictorRef.current.hasPending()) {
@@ -914,6 +911,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               fx.releaseResizeHold();
               return;
             }
+          }
+          if (!latestRef.current.isResizing) {
+            clearResizeLock();
           }
         };
 

@@ -102,9 +102,9 @@ const TRAIL_LAG_MS = 190;
 const SCROLL_TAU_MS = 55;
 const SCROLL_GATE_MS = 450;
 const SYNC_HOLD_MAX_MS = 64;
-const RESIZE_HOLD_QUIET_MS = 95;
-const RESIZE_HOLD_IDLE_MS = 70;
-const RESIZE_HOLD_MAX_MS = 320;
+const RESIZE_HOLD_QUIET_MS = 115;
+const RESIZE_HOLD_IDLE_MS = 135;
+const RESIZE_HOLD_MAX_MS = 450;
 const MAX_TRAILS = 6;
 const TRAIL_ALPHA = 0.32;
 const MAX_JUMP_COLS = 60;
@@ -179,6 +179,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
   let resizeHoldActive = false;
   let resizeHoldStartedAt = 0;
   let resizeHoldReleaseAt = 0;
+  let resizeHoldPreNonBlank = 0;
   let resizeHoldTimer: number | null = null;
 
   const enabled = (): boolean => {
@@ -409,7 +410,10 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     // Post-resize snapshot hold: paint the crisp 1:1 pre-resize image over termCanvas
     // while the remote TUI finishes its SIGWINCH erase -> redraw sequence.
     if (resizeHoldActive && snapCanvas && snapCanvas.width > 0 && snapCanvas.height > 0) {
-      if (now >= resizeHoldReleaseAt || now - resizeHoldStartedAt >= RESIZE_HOLD_MAX_MS) {
+      const hitMax = now - resizeHoldStartedAt >= RESIZE_HOLD_MAX_MS;
+      const readyByTime = now >= resizeHoldReleaseAt;
+      const looksErased = !hitMax && readyByTime && isScreenMidErase();
+      if (hitMax || (readyByTime && !looksErased)) {
         resizeHoldActive = false;
         if (resizeHoldTimer !== null) {
           clearTimeout(resizeHoldTimer);
@@ -524,6 +528,33 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     if (active) raf = requestAnimationFrame(tick);
   };
 
+  const countNonBlankRows = (wasm: WasmLike | null): number => {
+    if (!wasm) return 0;
+    let count = 0;
+    try {
+      for (let y = 0; y < term.rows; y++) {
+        const line = wasm.getLine(y);
+        if (!line) continue;
+        for (let x = 0; x < line.length; x++) {
+          const cp = line[x].codepoint ?? 0;
+          if (cp !== 0 && cp !== 32) {
+            count++;
+            break;
+          }
+        }
+      }
+    } catch {
+      return 0;
+    }
+    return count;
+  };
+
+  const isScreenMidErase = (): boolean => {
+    if (resizeHoldPreNonBlank < 3 || !lastWasm) return false;
+    const cur = countNonBlankRows(lastWasm);
+    return cur <= Math.max(1, Math.floor(resizeHoldPreNonBlank * 0.4));
+  };
+
   const clearResizeHoldTimer = () => {
     if (resizeHoldTimer !== null) {
       clearTimeout(resizeHoldTimer);
@@ -550,6 +581,13 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
     const delay = Math.max(0, Math.ceil(targetAt - now));
     resizeHoldTimer = setTimeout(() => {
       resizeHoldTimer = null;
+      const t = performance.now();
+      if (resizeHoldActive && t < resizeHoldStartedAt + RESIZE_HOLD_MAX_MS && isScreenMidErase()) {
+        // Screen is currently wiped by TUI erase-before-redraw; wait a bit longer for content.
+        resizeHoldReleaseAt = Math.min(resizeHoldStartedAt + RESIZE_HOLD_MAX_MS, t + 60);
+        scheduleResizeHoldRelease(t);
+        return;
+      }
       releaseResizeHold();
     }, delay) as unknown as number;
   };
@@ -570,6 +608,7 @@ export function installTerminalFx(term: Terminal, host: HTMLElement, opts: Termi
       const now = performance.now();
       resizeHoldActive = true;
       resizeHoldStartedAt = now;
+      resizeHoldPreNonBlank = countNonBlankRows(lastWasm);
       resizeHoldReleaseAt = now + RESIZE_HOLD_IDLE_MS;
       // Paint immediately onto the overlay before term.resize() mutates termCanvas.
       syncOverlaySize();
