@@ -16,7 +16,9 @@ import {
   detectLocalGateway,
   discoverTailscaleViaApi,
   fetchAuthStatus,
+  fetchBatteries,
   fetchHosts,
+  fetchLimits,
   fetchTailscaleDevices,
   loginGateway,
   saveHost,
@@ -31,6 +33,7 @@ import { HostIcon, resolveBlockVisual, shortenPath } from './rex/appIcons';
 import { haptic, isHapticsEnabled, setHapticsEnabled } from './rex/haptics';
 import { detectIsMac } from './rex/keyRouting';
 import type { LocalEchoMode } from './rex/localEcho';
+import { DEFAULT_THEME, THEME_CHROME_COLOR, isThemeName, nextTheme, type ThemeName } from './rex/themes';
 import {
   encodeTermKey,
   type LatchState,
@@ -39,7 +42,9 @@ import {
 } from './rex/termKeys';
 import type {
   AppConnectionMode,
+  HostBattery,
   HostConfig,
+  HostLimitsReport,
   PreviewTarget,
   RexEventEnvelope,
   RexHostRuntime,
@@ -62,6 +67,7 @@ import { HostsModal } from './components/HostsModal';
 import { LoginScreen, type DirectConnectOptions } from './components/LoginScreen';
 import { ClipboardModal } from './components/ClipboardModal';
 import { LeafPreviewPane } from './components/LeafPreviewPane';
+import { LimitsPage } from './components/LimitsPage';
 import { ToastBar, type ToastItem } from './components/ToastBar';
 
 const MOBILE_BREAKPOINT = 768;
@@ -71,6 +77,29 @@ function getSavedAppMode(): AppConnectionMode | null {
   const saved = localStorage.getItem(STORAGE_KEYS.appMode);
   if (saved === 'direct' || saved === 'gateway') return saved;
   return null;
+}
+
+function resolveDirectEndpoint(
+  host: HostConfig,
+  appMode: AppConnectionMode,
+  directFallbackIds: Record<string, true>,
+): string | undefined {
+  if (appMode === 'direct' || host.connectionMode === 'direct') {
+    const ep = host.endpoint.trim();
+    return ep || undefined;
+  }
+  if (directFallbackIds[host.id]) return undefined;
+  const tsUrl = host.tailscale_rex_url?.trim();
+  if (tsUrl && /^(https?|wss?):\/\//i.test(tsUrl)) {
+    return tsUrl;
+  }
+  if (
+    host.connection_kind === 'tailscale-native' &&
+    /^(https?|wss?):\/\//i.test(host.endpoint.trim())
+  ) {
+    return host.endpoint.trim();
+  }
+  return undefined;
 }
 
 function normalizeDirectEndpoint(rawUrl: string): string {
@@ -226,13 +255,10 @@ function targetKey(t: ActiveTarget): string {
   return `${t.hostId}:${t.sessionId}:${t.windowId}`;
 }
 
-function getInitialTheme(): 'dark' | 'light' {
+function getInitialTheme(): ThemeName {
   const saved = localStorage.getItem(STORAGE_KEYS.theme);
-  if (saved === 'dark' || saved === 'light') return saved;
-  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
-    return 'light';
-  }
-  return 'dark';
+  if (isThemeName(saved)) return saved;
+  return DEFAULT_THEME;
 }
 
 function getInitialLocalEcho(): LocalEchoMode {
@@ -320,7 +346,7 @@ export default function App() {
   const skipNextBootCheckRef = useRef<boolean>(false);
 
   // Preferences
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => getInitialTheme());
+  const [theme, setTheme] = useState<ThemeName>(() => getInitialTheme());
   const [localEchoMode, setLocalEchoMode] = useState<LocalEchoMode>(() => getInitialLocalEcho());
   const [fontSize, setFontSize] = useState<number>(() => getInitialFontSize());
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => getInitialSidebarOpen());
@@ -372,6 +398,12 @@ export default function App() {
 
   // Hosts, Tailscale discovery, Rex runtimes, data tickets & active selection
   const [hosts, setHosts] = useState<HostConfig[]>([]);
+  const [batteries, setBatteries] = useState<Record<string, HostBattery>>({});
+  const [limitsOpen, setLimitsOpen] = useState<boolean>(false);
+  const [limitsMap, setLimitsMap] = useState<Record<string, HostLimitsReport>>({});
+  const [limitsLoading, setLimitsLoading] = useState<boolean>(false);
+  const [limitsError, setLimitsError] = useState<string | undefined>(undefined);
+  const [directFallbackIds, setDirectFallbackIds] = useState<Record<string, true>>({});
   const [tailscale, setTailscale] = useState<TailscaleDiscoveryResponse | null>(null);
   const [refreshingTailscale, setRefreshingTailscale] = useState<boolean>(false);
   const [runtimesMap, setRuntimesMap] = useState<Record<string, RexHostRuntime>>({});
@@ -408,6 +440,10 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem(STORAGE_KEYS.theme, theme);
+    // The PWA status bar follows the chosen theme rather than the OS light/dark setting.
+    document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+      m.setAttribute('content', THEME_CHROME_COLOR[theme]);
+    });
   }, [theme]);
 
   useEffect(() => {
@@ -605,6 +641,56 @@ export default function App() {
     void reloadHosts();
     void reloadTailscale(false);
   }, [appMode, authPhase, reloadHosts, reloadTailscale]);
+
+  // Host batteries (laptops report theirs to the gateway every minute); polled while visible.
+  useEffect(() => {
+    if (authPhase !== 'ready' || appMode !== 'gateway') {
+      setBatteries({});
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      if (document.visibilityState === 'hidden') return;
+      fetchBatteries(gatewayUrl, authToken)
+        .then((next) => {
+          if (!cancelled) setBatteries(next);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = window.setInterval(load, 60_000);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [appMode, authPhase, authToken, gatewayUrl]);
+
+  const loadLimits = useCallback(
+    async (refresh = false) => {
+      if (appMode !== 'gateway') {
+        setLimitsError('Provider limits are served by the gateway (/api/limits). Switch to gateway mode to view them.');
+        return;
+      }
+      setLimitsLoading(true);
+      setLimitsError(undefined);
+      try {
+        const next = await fetchLimits(gatewayUrl, authToken, refresh);
+        setLimitsMap(next);
+      } catch (err) {
+        setLimitsError(err instanceof Error ? err.message : 'Failed to load provider limits');
+      } finally {
+        setLimitsLoading(false);
+      }
+    },
+    [appMode, authToken, gatewayUrl],
+  );
+
+  useEffect(() => {
+    if (!limitsOpen || authPhase !== 'ready') return;
+    void loadLimits(false);
+  }, [authPhase, limitsOpen, loadLimits]);
 
   // Helper: update a single host's runtime immutably
   const updateRuntime = useCallback(
@@ -1095,8 +1181,9 @@ export default function App() {
 
     // Spawn control clients for newly added hosts (or recreate if direct endpoint changed)
     for (const host of hosts) {
-      const isDirectHost = appMode === 'direct' || host.connectionMode === 'direct';
-      const targetDirectEndpoint = isDirectHost ? host.endpoint.trim() || undefined : undefined;
+      const targetDirectEndpoint = resolveDirectEndpoint(host, appMode, directFallbackIds);
+      const isOpportunisticDirect =
+        Boolean(targetDirectEndpoint) && appMode === 'gateway' && host.connectionMode !== 'direct';
       const existingClient = clientsRef.current.get(host.id);
       if (existingClient) {
         if (existingClient.getDirectEndpoint() === targetDirectEndpoint) continue;
@@ -1120,6 +1207,15 @@ export default function App() {
           onRtt: (rttMs) => {
             updateRuntime(hostId, (rt) => ({ ...rt, rttMs }));
           },
+          ...(isOpportunisticDirect
+            ? {
+                onDirectFailed: () => {
+                  setDirectFallbackIds((prev) =>
+                    prev[hostId] ? prev : { ...prev, [hostId]: true },
+                  );
+                },
+              }
+            : {}),
           onWelcome: (welcome) => {
             updateRuntime(hostId, (rt) => ({
               ...rt,
@@ -1199,7 +1295,7 @@ export default function App() {
             handleControlEvent(hostId, client, ev);
           },
         },
-        isDirectHost ? { directEndpoint: host.endpoint } : {},
+        targetDirectEndpoint ? { directEndpoint: targetDirectEndpoint } : {},
       );
 
       clientsRef.current.set(hostId, client);
@@ -1209,6 +1305,7 @@ export default function App() {
     appMode,
     authPhase,
     authToken,
+    directFallbackIds,
     gatewayUrl,
     handleControlEvent,
     hosts,
@@ -1579,7 +1676,7 @@ export default function App() {
   }, []);
 
   const handleToggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+    setTheme((prev) => nextTheme(prev));
   }, []);
 
   const handleCycleLocalEcho = useCallback(() => {
@@ -2529,11 +2626,7 @@ export default function App() {
                       authToken={authToken}
                       control={ctrl}
                       ticketMap={ticketMaps[target.hostId] || {}}
-                      directEndpoint={
-                        rt.host.connectionMode === 'direct' || appMode === 'direct'
-                          ? rt.host.endpoint
-                          : undefined
-                      }
+                      directEndpoint={resolveDirectEndpoint(rt.host, appMode, directFallbackIds)}
                       isMobile={true}
                       visible={isActiveWin}
                       modifierLatchRef={modifierLatchRef}
@@ -2562,11 +2655,22 @@ export default function App() {
               }}
             />
           </div>
+        ) : limitsOpen ? (
+          <LimitsPage
+            runtimes={runtimes}
+            limitsMap={limitsMap}
+            gatewayUrl={gatewayUrl}
+            loading={limitsLoading}
+            error={limitsError}
+            onRefresh={() => void loadLimits(true)}
+            onBack={() => setLimitsOpen(false)}
+          />
         ) : (
           <MobileHome
             runtimes={runtimes}
             attentionOnly={attentionOnly}
             theme={theme}
+            batteries={batteries}
             tailscaleDevices={tailscale?.devices || []}
             tailnet={tailscale?.tailnet}
             refreshingTailscale={refreshingTailscale}
@@ -2582,6 +2686,7 @@ export default function App() {
             onToggleTheme={handleToggleTheme}
             onToggleAttentionOnly={() => setAttentionOnly((v) => !v)}
             onOpenPalette={() => setPaletteOpen(true)}
+            onOpenLimits={() => setLimitsOpen(true)}
             onOpenHosts={() => setHostsModalOpen(true)}
           />
         )
@@ -2593,6 +2698,7 @@ export default function App() {
             active={active}
             attentionOnly={attentionOnly}
             theme={theme}
+            batteries={batteries}
             localEchoMode={localEchoMode}
             tailscaleDevices={tailscale?.devices || []}
             tailnet={tailscale?.tailnet}
@@ -2620,6 +2726,8 @@ export default function App() {
             onToggleTheme={handleToggleTheme}
             onCycleLocalEcho={handleCycleLocalEcho}
             onOpenHosts={() => setHostsModalOpen(true)}
+            onOpenLimits={() => setLimitsOpen((v) => !v)}
+            limitsOpen={limitsOpen}
             onOpenClipboard={() => setClipboardOpen(true)}
             onTogglePreview={() => handleOpenPreview()}
             previewOpen={previewOpen}
@@ -2661,8 +2769,20 @@ export default function App() {
               />
             )}
 
+            {limitsOpen && (
+              <LimitsPage
+                runtimes={runtimes}
+                limitsMap={limitsMap}
+                gatewayUrl={gatewayUrl}
+                loading={limitsLoading}
+                error={limitsError}
+                onRefresh={() => void loadLimits(true)}
+                onBack={() => setLimitsOpen(false)}
+              />
+            )}
+
             {active && activeRuntime && activeWindow && activeControl ? (
-              <div className="rex-workspace-body">
+              <div className="rex-workspace-body" style={limitsOpen ? { display: 'none' } : undefined}>
                 <div className="rex-workspace-windows">
                   {renderMountedWindows.map((target) => {
                     const rt = runtimesMap[target.hostId];
@@ -2696,11 +2816,7 @@ export default function App() {
                           authToken={authToken}
                           control={ctrl}
                           ticketMap={ticketMaps[target.hostId] || {}}
-                          directEndpoint={
-                            rt.host.connectionMode === 'direct' || appMode === 'direct'
-                              ? rt.host.endpoint
-                              : undefined
-                          }
+                          directEndpoint={resolveDirectEndpoint(rt.host, appMode, directFallbackIds)}
                           isMobile={false}
                           visible={isActiveWin}
                           onOpenPreview={handleOpenPreview}
@@ -2730,11 +2846,7 @@ export default function App() {
                     ports={activeBlocks.flatMap((b) => activeRuntime.blockMeta[b.block_id]?.ports || [])}
                     gatewayUrl={gatewayUrl}
                     authToken={authToken}
-                    directEndpoint={
-                      activeRuntime.host.connectionMode === 'direct' || appMode === 'direct'
-                        ? activeRuntime.host.endpoint
-                        : undefined
-                    }
+                    directEndpoint={resolveDirectEndpoint(activeRuntime.host, appMode, directFallbackIds)}
                     control={activeControl}
                     isMobile={false}
                     widthPx={previewWidth}
@@ -2843,6 +2955,10 @@ export default function App() {
         onOpenClipboard={() => {
           setClipboardOpen(true);
         }}
+        onOpenLimits={() => {
+          setPaletteOpen(false);
+          setLimitsOpen(true);
+        }}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleTheme={handleToggleTheme}
         onCycleLocalEcho={handleCycleLocalEcho}
@@ -2883,11 +2999,7 @@ export default function App() {
           ports={activeBlocks.flatMap((b) => activeRuntime.blockMeta[b.block_id]?.ports || [])}
           gatewayUrl={gatewayUrl}
           authToken={authToken}
-          directEndpoint={
-            activeRuntime.host.connectionMode === 'direct' || appMode === 'direct'
-              ? activeRuntime.host.endpoint
-              : undefined
-          }
+          directEndpoint={resolveDirectEndpoint(activeRuntime.host, appMode, directFallbackIds)}
           control={activeControl}
           isMobile={true}
           widthPx={previewWidth}

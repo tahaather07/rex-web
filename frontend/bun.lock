@@ -5,7 +5,7 @@
     "": {
       "name": "rex-web",
       "dependencies": {
-        "ghostty-web": "^0.4.0",
+        "ghostty-web": "0.4.0-next.33.g3b8e484",
         "lucide-react": "^0.511.0",
         "motion": "^15.0.3",
         "react": "^19.1.0",
@@ -217,7 +217,7 @@
 
     "gensync": ["gensync@1.0.0-beta.2", "", {}, "sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg=="],
 
-    "ghostty-web": ["ghostty-web@0.4.0", "", {}, "sha512-0puDBik2qapbD/QQBW9o5ZHfXnZBqZWx/ctBiVtKZ6ZLds4NYb+wZuw1cRLXZk9zYovIQ908z3rvFhexAvc5Hg=="],
+    "ghostty-web": ["ghostty-web@0.4.0-next.33.g3b8e484", "", {}, "sha512-dEAA+FpjFpU2eVPHBR6CU7x2ILEZECSyj2eR+7rGpdr1Fz6MTKldbPHo6qCjFDV/sompQ4g7D3RRV4hyx4SsFQ=="],
 
     "js-tokens": ["js-tokens@4.0.0", "", {}, "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ=="],
 

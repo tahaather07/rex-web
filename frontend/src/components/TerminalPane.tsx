@@ -20,6 +20,7 @@ import {
 import type { RexControlClient } from '../rex/controlClient';
 import { uploadTerminalFiles } from '../rex/bytesStream';
 import { getGhostty } from '../rex/ghosttyInit';
+import type { ThemeName } from '../rex/themes';
 import { RexTerminalStream, type RexStreamControlMsg } from '../rex/terminalStream';
 import {
   LOCAL_ECHO_STALE_MS,
@@ -65,7 +66,7 @@ interface TerminalPaneProps {
   focused: boolean;
   zoomed: boolean;
   visible?: boolean;
-  theme: 'dark' | 'light';
+  theme: ThemeName;
   fontSize: number;
   rttMs?: number;
   localEchoMode: LocalEchoMode;
@@ -134,6 +135,38 @@ const DARK_GHOSTTY_THEME: ITheme = {
   brightWhite: '#f4f6fa',
 };
 
+const BLACK_SURFACE = {
+  focusedBg: '#0c0c0c',
+  unfocusedBg: '#070707',
+  focusedCursor: '#ff8a1f',
+  unfocusedCursor: '#7a5230',
+} as const;
+
+const BLACK_GHOSTTY_THEME: ITheme = {
+  background: BLACK_SURFACE.focusedBg,
+  foreground: '#ececec',
+  cursor: BLACK_SURFACE.focusedCursor,
+  cursorAccent: BLACK_SURFACE.focusedBg,
+  selectionBackground: 'rgba(255, 138, 31, 0.32)',
+  selectionForeground: '#ffffff',
+  black: '#1c1c1c',
+  red: '#e5606a',
+  green: '#4cc37a',
+  yellow: '#f0b450',
+  blue: '#6aa6eb',
+  magenta: '#c08af5',
+  cyan: '#52c1cf',
+  white: '#d6d6d6',
+  brightBlack: '#5c5c5c',
+  brightRed: '#f28b92',
+  brightGreen: '#70d998',
+  brightYellow: '#ffc876',
+  brightBlue: '#8fc0f5',
+  brightMagenta: '#d3aefb',
+  brightCyan: '#78d6e2',
+  brightWhite: '#ffffff',
+};
+
 const LIGHT_GHOSTTY_THEME: ITheme = {
   background: LIGHT_SURFACE.focusedBg,
   foreground: '#1e222a',
@@ -159,6 +192,18 @@ const LIGHT_GHOSTTY_THEME: ITheme = {
   brightWhite: '#fcfcfd',
 };
 
+const SURFACES: Record<ThemeName, typeof DARK_SURFACE | typeof LIGHT_SURFACE | typeof BLACK_SURFACE> = {
+  dark: DARK_SURFACE,
+  black: BLACK_SURFACE,
+  light: LIGHT_SURFACE,
+};
+
+const GHOSTTY_THEMES: Record<ThemeName, ITheme> = {
+  dark: DARK_GHOSTTY_THEME,
+  black: BLACK_GHOSTTY_THEME,
+  light: LIGHT_GHOSTTY_THEME,
+};
+
 const PALETTE_KEYS = [
   'black',
   'red',
@@ -179,13 +224,13 @@ const PALETTE_KEYS = [
 ] as const;
 
 function buildGhosttyTheme(
-  theme: 'dark' | 'light',
+  theme: ThemeName,
   focused: boolean,
   bgOverride?: string,
   cursorOverride?: string,
 ): ITheme {
-  const base = theme === 'dark' ? DARK_GHOSTTY_THEME : LIGHT_GHOSTTY_THEME;
-  const surface = theme === 'dark' ? DARK_SURFACE : LIGHT_SURFACE;
+  const base = GHOSTTY_THEMES[theme];
+  const surface = SURFACES[theme];
   const bg = bgOverride ?? (focused ? surface.focusedBg : surface.unfocusedBg);
   const cursor = cursorOverride ?? (focused ? surface.focusedCursor : surface.unfocusedCursor);
   return {
@@ -310,27 +355,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   // Track rendered Ghostty surface colors for smooth focus crossfading
   const renderedSurfaceRef = useRef<{
-    theme: 'dark' | 'light';
+    theme: ThemeName;
     bg: string;
     cursor: string;
   }>({
     theme,
-    bg:
-      theme === 'dark'
-        ? focused
-          ? DARK_SURFACE.focusedBg
-          : DARK_SURFACE.unfocusedBg
-        : focused
-          ? LIGHT_SURFACE.focusedBg
-          : LIGHT_SURFACE.unfocusedBg,
-    cursor:
-      theme === 'dark'
-        ? focused
-          ? DARK_SURFACE.focusedCursor
-          : DARK_SURFACE.unfocusedCursor
-        : focused
-          ? LIGHT_SURFACE.focusedCursor
-          : LIGHT_SURFACE.unfocusedCursor,
+    bg: focused ? SURFACES[theme].focusedBg : SURFACES[theme].unfocusedBg,
+    cursor: focused ? SURFACES[theme].focusedCursor : SURFACES[theme].unfocusedCursor,
   });
 
   useEffect(() => {
@@ -374,7 +405,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         const mountTheme = latestRef.current.theme;
         const mountFocused = latestRef.current.focused;
         const mountFontSize = latestRef.current.fontSize;
-        const initialSurface = mountTheme === 'dark' ? DARK_SURFACE : LIGHT_SURFACE;
+        const initialSurface = SURFACES[mountTheme];
         const initialBg = mountFocused ? initialSurface.focusedBg : initialSurface.unfocusedBg;
         const initialCursor = mountFocused ? initialSurface.focusedCursor : initialSurface.unfocusedCursor;
         const initialGhosttyTheme = buildGhosttyTheme(mountTheme, mountFocused, initialBg, initialCursor);
@@ -903,13 +934,50 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         let lastRequestedRows = 0;
         let pendingClaimOwner = false;
         let resizeTimer: number | null = null;
+        let resyncTimer: number | null = null;
+        let resyncSeq = 0;
+
+        const scheduleServerResync = (targetCols: number, targetRows: number) => {
+          if (resyncTimer !== null) window.clearTimeout(resyncTimer);
+          const mySeq = ++resyncSeq;
+          resyncTimer = window.setTimeout(() => {
+            resyncTimer = null;
+            if (disposed || mySeq !== resyncSeq || !isHydrated) return;
+            if (term.cols !== targetCols || term.rows !== targetRows) return;
+            void control
+              .formatTerminalVt(sessionId, block.block_id)
+              .then((freshVt) => {
+                if (disposed || mySeq !== resyncSeq || !freshVt) return;
+                if (term.cols !== targetCols || term.rows !== targetRows) return;
+                if (predictorRef.current.hasPending()) {
+                  predictorRef.current.reset();
+                  clearInlineEcho();
+                }
+                term.reset();
+                const termInternal = term as unknown as {
+                  selectionManager?: { wasmTerm?: unknown };
+                };
+                if (termInternal.selectionManager && term.wasmTerm) {
+                  termInternal.selectionManager.wasmTerm = term.wasmTerm;
+                }
+                term.write(freshVt, () => {
+                  if (disposed || mySeq !== resyncSeq) return;
+                  if (term.renderer && term.wasmTerm) {
+                    term.renderer.render(term.wasmTerm, true, term.viewportY, term);
+                  }
+                });
+              })
+              .catch(() => {});
+          }, 400);
+        };
 
         const applyServerSize = (cols: number, rows: number) => {
           if (disposed) return;
           if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
           const nextCols = Math.max(2, Math.floor(cols));
           const nextRows = Math.max(2, Math.floor(rows));
-          if (term.cols !== nextCols || term.rows !== nextRows) {
+          const changed = term.cols !== nextCols || term.rows !== nextRows;
+          if (changed) {
             if (predictorRef.current.hasPending()) {
               predictorRef.current.reset();
               clearInlineEcho();
@@ -922,6 +990,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             } catch {
               return;
             }
+            // ghostty-web@0.4.0's WASM resize/reflow can corrupt scrollback rows and
+            // codepoints on wide/dense TUI output; re-sync the exact screen from Rex.
+            scheduleServerResync(nextCols, nextRows);
           }
           if (term.renderer && term.wasmTerm) {
             term.renderer.render(term.wasmTerm, true, term.viewportY, term);
@@ -1160,6 +1231,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           pinnedUpRef.current = false;
           clearEchoTimer();
           if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+          if (resyncTimer !== null) window.clearTimeout(resyncTimer);
           ro.disconnect();
           dataDisposable.dispose();
           stream.close();
@@ -1259,7 +1331,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     const applyTheme = applyThemeRef.current;
     if (!term || !applyTheme) return;
 
-    const surface = theme === 'dark' ? DARK_SURFACE : LIGHT_SURFACE;
+    const surface = SURFACES[theme];
     const targetBg = focused ? surface.focusedBg : surface.unfocusedBg;
     const targetCursor = focused ? surface.focusedCursor : surface.unfocusedCursor;
     const prev = renderedSurfaceRef.current;

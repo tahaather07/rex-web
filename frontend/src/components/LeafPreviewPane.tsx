@@ -72,6 +72,72 @@ interface LoadedFileState {
 const MIN_WIDTH_PX = 320;
 const MAX_WIDTH_PX = 920;
 
+function isHtmlArtifact(name: string): boolean {
+  return /\.(?:html|htm)$/i.test(name);
+}
+
+function isSvgArtifact(name: string): boolean {
+  return /\.svg$/i.test(name);
+}
+
+function isSheetArtifact(name: string): boolean {
+  return /\.(?:csv|tsv)$/i.test(name);
+}
+
+function parseDelimitedTable(text: string, delimiter: ',' | '\t', maxRows = 500): {
+  rows: string[][];
+  truncated: boolean;
+} {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let truncated = false;
+  const len = text.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(field);
+      field = '';
+      if (row.some((c) => c.length > 0)) {
+        rows.push(row);
+        if (rows.length >= maxRows) {
+          truncated = i + 1 < len;
+          break;
+        }
+      }
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (!truncated && (field.length > 0 || row.length > 0)) {
+    row.push(field);
+    if (row.some((c) => c.length > 0)) rows.push(row);
+  }
+  return { rows, truncated };
+}
+
 function joinRemotePath(dir: string, name: string): string {
   const cleanName = name.replace(/^\/+/, '');
   if (!dir) return cleanName;
@@ -332,6 +398,8 @@ export const LeafPreviewPane: React.FC<LeafPreviewPaneProps> = ({
   const [fileProgress, setFileProgress] = useState<{ loaded: number; total: number } | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [mdViewMode, setMdViewMode] = useState<'rendered' | 'raw'>('rendered');
+  const [artifactViewMode, setArtifactViewMode] = useState<'preview' | 'source'>('preview');
+  const [artifactViewport, setArtifactViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [copiedContents, setCopiedContents] = useState(false);
   const [imageZoom, setImageZoom] = useState<number | 'fit'>('fit');
   const [fileRefreshNonce, setFileRefreshNonce] = useState(0);
@@ -434,7 +502,7 @@ export const LeafPreviewPane: React.FC<LeafPreviewPaneProps> = ({
         const name = meta.name || activeFilePath.split('/').pop() || activeFilePath;
         const kind = classifyPreviewFile(name);
         let textContent: string | null = null;
-        if (kind === 'markdown' || kind === 'code') {
+        if (kind === 'markdown' || kind === 'code' || isSvgArtifact(name)) {
           textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
         }
         setFileState({
@@ -712,6 +780,15 @@ export const LeafPreviewPane: React.FC<LeafPreviewPaneProps> = ({
   };
 
   if (!open) return null;
+
+  const isHtmlFile = Boolean(fileState && isHtmlArtifact(fileState.name));
+  const isSvgFile = Boolean(fileState && isSvgArtifact(fileState.name));
+  const isSheetFile = Boolean(fileState && isSheetArtifact(fileState.name));
+  const parsedSheet = useMemo(() => {
+    if (!fileState || !isSheetFile || fileState.textContent === null) return null;
+    const delim: ',' | '\t' = /\.tsv$/i.test(fileState.name) ? '\t' : ',';
+    return parseDelimitedTable(fileState.textContent, delim);
+  }, [fileState, isSheetFile]);
 
   const panelStyle: React.CSSProperties = isMobile
     ? { width: '100%' }
@@ -997,6 +1074,56 @@ export const LeafPreviewPane: React.FC<LeafPreviewPaneProps> = ({
             </div>
 
             <div className="rex-leaf-reader-actions">
+              {(isHtmlFile || isSvgFile || isSheetFile) && (
+                <div className="rex-leaf-mini-seg" role="group" aria-label="Artifact view mode">
+                  <Tooltip label={isSheetFile ? 'Sheet View' : 'Live Preview'} side="bottom">
+                    <button
+                      type="button"
+                      className={`rex-leaf-mini-seg-btn${artifactViewMode === 'preview' ? ' active' : ''}`}
+                      onClick={() => setArtifactViewMode('preview')}
+                      aria-label="Preview mode"
+                    >
+                      <Eye size={12} />
+                    </button>
+                  </Tooltip>
+                  <Tooltip label="Raw Source" side="bottom">
+                    <button
+                      type="button"
+                      className={`rex-leaf-mini-seg-btn${artifactViewMode === 'source' ? ' active' : ''}`}
+                      onClick={() => setArtifactViewMode('source')}
+                      aria-label="Source mode"
+                    >
+                      <Code2 size={12} />
+                    </button>
+                  </Tooltip>
+                </div>
+              )}
+
+              {isHtmlFile && artifactViewMode === 'preview' && (
+                <div className="rex-leaf-mini-seg" role="group" aria-label="Artifact viewport">
+                  <Tooltip label="Desktop Width" side="bottom">
+                    <button
+                      type="button"
+                      className={`rex-leaf-mini-seg-btn${artifactViewport === 'desktop' ? ' active' : ''}`}
+                      onClick={() => setArtifactViewport('desktop')}
+                      aria-label="Desktop viewport"
+                    >
+                      <Monitor size={12} />
+                    </button>
+                  </Tooltip>
+                  <Tooltip label="Mobile Width (390px)" side="bottom">
+                    <button
+                      type="button"
+                      className={`rex-leaf-mini-seg-btn${artifactViewport === 'mobile' ? ' active' : ''}`}
+                      onClick={() => setArtifactViewport('mobile')}
+                      aria-label="Mobile viewport"
+                    >
+                      <Smartphone size={12} />
+                    </button>
+                  </Tooltip>
+                </div>
+              )}
+
               {fileState?.kind === 'markdown' && (
                 <div className="rex-leaf-mini-seg" role="group" aria-label="Markdown view mode">
                   <Tooltip label="Rendered Markdown" side="bottom">
@@ -1090,11 +1217,68 @@ export const LeafPreviewPane: React.FC<LeafPreviewPaneProps> = ({
               />
             )}
 
-            {/* Code or Markdown Raw */}
+            {/* HTML Artifact: Sandboxed Preview (no allow-same-origin) */}
+            {!fileLoading &&
+              !fileError &&
+              isHtmlFile &&
+              artifactViewMode === 'preview' &&
+              fileState?.textContent !== null &&
+              fileState?.textContent !== undefined && (
+                <div className="rex-leaf-artifact-frame-wrap">
+                  <iframe
+                    className={`rex-leaf-artifact-iframe${artifactViewport === 'mobile' ? ' is-mobile' : ''}`}
+                    title={fileState.name}
+                    sandbox="allow-scripts"
+                    srcDoc={fileState.textContent}
+                  />
+                </div>
+              )}
+
+            {/* CSV / TSV Sheet Grid Preview */}
+            {!fileLoading &&
+              !fileError &&
+              isSheetFile &&
+              artifactViewMode === 'preview' &&
+              parsedSheet && (
+                <div className="rex-leaf-sheet-wrap">
+                  <div className="rex-leaf-code-view-bar">
+                    <span className="rex-leaf-code-view-meta">
+                      {parsedSheet.rows.length} {parsedSheet.rows.length === 1 ? 'row' : 'rows'}
+                      {parsedSheet.truncated ? ' (capped at 500)' : ''}
+                    </span>
+                  </div>
+                  <table className="rex-leaf-sheet-table">
+                    {parsedSheet.rows.length > 0 && (
+                      <thead>
+                        <tr>
+                          {parsedSheet.rows[0].map((cell, ci) => (
+                            <th key={ci}>{cell}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                    )}
+                    <tbody>
+                      {parsedSheet.rows.slice(1).map((r, ri) => (
+                        <tr key={ri}>
+                          {r.map((cell, ci) => (
+                            <td key={ci} title={cell}>
+                              {cell}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+            {/* Code or Markdown Raw or Artifact Source */}
             {!fileLoading &&
               !fileError &&
               fileState &&
-              (fileState.kind === 'code' ||
+              ((fileState.kind === 'code' &&
+                !((isHtmlFile || isSheetFile) && artifactViewMode === 'preview')) ||
+                (isSvgFile && artifactViewMode === 'source') ||
                 (fileState.kind === 'markdown' && mdViewMode === 'raw')) && (
                 <div className="rex-leaf-code-view">
                   <div className="rex-leaf-code-view-bar">
@@ -1121,8 +1305,12 @@ export const LeafPreviewPane: React.FC<LeafPreviewPaneProps> = ({
                 </div>
               )}
 
-            {/* Image Viewer */}
-            {!fileLoading && !fileError && fileState?.kind === 'image' && blobUrl && (
+            {/* Image Viewer (hidden when viewing raw SVG source) */}
+            {!fileLoading &&
+              !fileError &&
+              fileState?.kind === 'image' &&
+              !(isSvgFile && artifactViewMode === 'source') &&
+              blobUrl && (
               <div className="rex-leaf-image-viewer">
                 <div className="rex-leaf-image-controls">
                   <button
@@ -1949,7 +2137,7 @@ const LEAF_PREVIEW_STYLES = `
 .rex-leaf-prose .rex-leaf-alert-body > :last-child { margin-bottom: 0; }
 .rex-leaf-prose .rex-leaf-alert-note {
   border-left-color: var(--rex-accent);
-  background: rgba(76, 141, 255, 0.1);
+  background: color-mix(in srgb, var(--rex-accent) 10%, transparent);
 }
 .rex-leaf-prose .rex-leaf-alert-note .rex-leaf-alert-title { color: var(--rex-accent); }
 .rex-leaf-prose .rex-leaf-alert-tip {
@@ -1982,7 +2170,7 @@ const LEAF_PREVIEW_STYLES = `
   overflow: hidden;
 }
 .rex-leaf-prose .rex-leaf-codeblock-mermaid {
-  border-color: rgba(76, 141, 255, 0.28);
+  border-color: color-mix(in srgb, var(--rex-accent) 28%, transparent);
 }
 .rex-leaf-prose .rex-leaf-codeblock-header {
   display: flex;
@@ -2042,7 +2230,7 @@ const LEAF_PREVIEW_STYLES = `
 }
 .rex-leaf-prose .rex-leaf-diff-hunk {
   color: var(--rex-accent);
-  background: rgba(76, 141, 255, 0.09);
+  background: color-mix(in srgb, var(--rex-accent) 9%, transparent);
 }
 .rex-leaf-prose .rex-leaf-diff-meta {
   color: var(--rex-txt-2);
@@ -2264,7 +2452,7 @@ const LEAF_PREVIEW_STYLES = `
 }
 .rex-leaf-port-pill.active {
   background: var(--rex-accent-soft);
-  border-color: rgba(76, 141, 255, 0.36);
+  border-color: color-mix(in srgb, var(--rex-accent) 36%, transparent);
   color: var(--rex-txt-1);
 }
 .rex-leaf-port-dot {

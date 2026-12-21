@@ -23,6 +23,7 @@ import secrets
 import signal
 import socket
 import sys
+import time
 import urllib.parse
 from typing import Any, Optional
 
@@ -36,6 +37,8 @@ from auth import (
     resolve_rate_limit_ip,
     validate_tailscale_config,
 )
+from battery import BatteryStore, read_battery_cached, validate_report
+from limits import LimitsStore, read_limits_cached, validate_limits_report
 from clipboard_store import DEFAULT_CLIPBOARD_PATH, ClipboardStore
 from port_proxy import PortProxyError, proxy_external_web_request, proxy_http_request
 from rex_transport import StreamReaderWriterAdapter, open_rex_websocket, probe_rex_host
@@ -210,6 +213,8 @@ class RexGatewayServer:
         self.enable_web_proxy = bool(cfg.get("enable_web_proxy", False))
         self.enable_port_proxy = bool(cfg.get("enable_port_proxy", True))
         self.clipboard = ClipboardStore(cfg.get("clipboard_path") or CLIPBOARD_PATH)
+        self.batteries = BatteryStore()
+        self.limits = LimitsStore()
 
     def _authorize(
         self,
@@ -645,6 +650,79 @@ class RexGatewayServer:
                 if path == "/api/tailscale/rex-status" and method == "GET":
                     rex_ts = await get_local_rex_tailscale_status()
                     await self._send_json(writer, 200, rex_ts, origin=origin)
+                    return
+
+                if path == "/api/battery" and method == "GET":
+                    discovered = await get_discovered_rex_hosts(force=False)
+                    hosts = merge_hosts(self.cfg.get("hosts", []), discovered)
+                    local_battery = None
+                    if any(h.get("is_self") or infer_connection_kind(h) == "local" for h in hosts):
+                        local_battery = await asyncio.to_thread(read_battery_cached)
+                    batteries: dict[str, Any] = {}
+                    for h in hosts:
+                        hid = str(h.get("id") or "")
+                        if not hid:
+                            continue
+                        if h.get("is_self") or infer_connection_kind(h) == "local":
+                            bat = {**local_battery, "updated_at": time.time()} if local_battery else None
+                        else:
+                            bat = self.batteries.battery_for(h)
+                        if bat:
+                            batteries[hid] = bat
+                    await self._send_json(writer, 200, {"batteries": batteries}, origin=origin)
+                    return
+
+                if path == "/api/battery" and method == "POST":
+                    try:
+                        data = json.loads(body_bytes.decode("utf-8") or "{}")
+                    except Exception:
+                        await self._send_json(writer, 400, {"error": "Invalid JSON"}, reason="Bad Request", origin=origin)
+                        return
+                    report, problem = validate_report(data)
+                    if report is None:
+                        await self._send_json(writer, 400, {"error": problem}, reason="Bad Request", origin=origin)
+                        return
+                    self.batteries.put(report)
+                    await self._send_json(writer, 200, {"ok": True}, origin=origin)
+                    return
+
+                if path == "/api/limits" and method == "GET":
+                    force_refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                    discovered = await get_discovered_rex_hosts(force=False)
+                    hosts = merge_hosts(self.cfg.get("hosts", []), discovered)
+                    local_providers: Optional[list[dict[str, Any]]] = None
+                    if any(h.get("is_self") or infer_connection_kind(h) == "local" for h in hosts):
+                        local_providers = await asyncio.to_thread(read_limits_cached, force_refresh)
+                    out_limits: dict[str, Any] = {}
+                    for h in hosts:
+                        hid = str(h.get("id") or "")
+                        if not hid:
+                            continue
+                        if h.get("is_self") or infer_connection_kind(h) == "local":
+                            out_limits[hid] = {
+                                "providers": local_providers or [],
+                                "updated_at": time.time(),
+                                "source": "local",
+                            }
+                        else:
+                            rep = self.limits.limits_for(h)
+                            if rep:
+                                out_limits[hid] = rep
+                    await self._send_json(writer, 200, {"limits": out_limits}, origin=origin)
+                    return
+
+                if path == "/api/limits" and method == "POST":
+                    try:
+                        data = json.loads(body_bytes.decode("utf-8") or "{}")
+                    except Exception:
+                        await self._send_json(writer, 400, {"error": "Invalid JSON"}, reason="Bad Request", origin=origin)
+                        return
+                    report, problem = validate_limits_report(data)
+                    if report is None:
+                        await self._send_json(writer, 400, {"error": problem}, reason="Bad Request", origin=origin)
+                        return
+                    self.limits.put(report)
+                    await self._send_json(writer, 200, {"ok": True}, origin=origin)
                     return
 
                 if path == "/api/hosts" and method == "POST":

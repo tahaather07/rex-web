@@ -319,14 +319,16 @@ export class RexTerminalStream {
     }
   }
 
-  private flushBufferedItems(): void {
+  private flushBufferedItems(dropStaleData = false): void {
     if (this.bufferedItems.length === 0) return;
     const pending = this.bufferedItems;
     this.bufferedItems = [];
     for (const item of pending) {
       if (this.closedByUser) return;
       if (item.kind === 'data') {
-        this.callbacks.onData(item.bytes);
+        if (!dropStaleData) {
+          this.callbacks.onData(item.bytes);
+        }
       } else {
         this.callbacks.onControl?.(item.msg);
       }
@@ -344,14 +346,18 @@ export class RexTerminalStream {
         this.hydrating = false;
         this.hydrated = true;
         this.callbacks.onHydrate?.(vt, initialCols, initialRows);
-        this.flushBufferedItems();
+        // `formatTerminalVt` reflects the live server buffer at response time, which is
+        // NEWER than any data chunks buffered while the RPC was in flight. Replaying those
+        // older ConPTY cursor-addressed patches on top of `vt` stamps stale text onto newer rows.
+        // Always flush control messages (resize/theme/child_exited), but drop stale data bytes.
+        this.flushBufferedItems(Boolean(vt));
       })
       .catch(() => {
         if (this.closedByUser) return;
         this.hydrating = false;
         this.hydrated = true;
         this.callbacks.onHydrate?.('', initialCols, initialRows);
-        this.flushBufferedItems();
+        this.flushBufferedItems(false);
       });
   }
 

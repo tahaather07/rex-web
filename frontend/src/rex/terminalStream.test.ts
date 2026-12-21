@@ -227,9 +227,7 @@ describe('RexTerminalStream in-band ordering', () => {
 
     expect(events).toEqual([
       'hydrate:SNAP_VT:80x24',
-      'data:OLD_GRID_BYTES',
       'resize:132x43',
-      'data:NEW_GRID_BYTES',
     ]);
 
     stream.close();

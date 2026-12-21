@@ -16,13 +16,14 @@ import type { LocalEchoMode } from '../rex/localEcho';
 import type { ModifierLatchLike, TermInput } from '../rex/termKeys';
 import { TerminalPane } from './TerminalPane';
 import { Tooltip } from './Tooltip';
+import type { ThemeName } from '../rex/themes';
 
 interface SplitLayoutProps {
   hostId: string;
   sessionId: string;
   windowView: WindowView;
   blockMeta: Record<string, TerminalBlockMeta>;
-  theme: 'dark' | 'light';
+  theme: ThemeName;
   fontSize: number;
   rttMs?: number;
   localEchoMode: LocalEchoMode;

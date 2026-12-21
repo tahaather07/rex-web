@@ -25,6 +25,40 @@ export interface HostConfig {
   tailscale_rex_url?: string;
 }
 
+/** A host's battery, as reported to the gateway. Absent for machines without one. */
+export interface HostBattery {
+  percent: number;
+  charging: boolean;
+  plugged: boolean | null;
+  minutes_left: number | null;
+  updated_at: number;
+}
+
+export interface ProviderLimitWindow {
+  id: string;
+  label: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at: string | null;
+}
+
+export interface ProviderLimitEntry {
+  provider: string;
+  label: string;
+  status: 'ok' | 'auth_expired' | 'error';
+  plan: string | null;
+  account: string | null;
+  windows: ProviderLimitWindow[];
+  extra_usage_enabled?: boolean;
+  error: string | null;
+}
+
+export interface HostLimitsReport {
+  providers: ProviderLimitEntry[];
+  updated_at: number;
+  source: 'local' | 'reported';
+}
+
 export interface TailscaleDevice {
   id: string;
   label: string;

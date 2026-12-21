@@ -6,7 +6,10 @@ import {
   ClipboardList,
   Command,
   Eye,
+  Layers,
   LogOut,
+  Flame,
+  Gauge,
   Moon,
   PanelLeftClose,
   Plus,
@@ -18,7 +21,9 @@ import {
   Zap, Sparkles } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { cycleAnimationStyle, useAnimationStyle } from '../rex/motion';
-import type { RexHostRuntime, TailscaleDevice } from '../rex/types';
+import type { HostBattery, RexHostRuntime, TailscaleDevice } from '../rex/types';
+import { THEME_LABELS, nextTheme, type ThemeName } from '../rex/themes';
+import { BatteryBadge } from './BatteryBadge';
 import { HostIcon, resolveBlockVisual, shortenPath } from '../rex/appIcons';
 import { resolveWindowTitle } from '../rex/controlClient';
 import { getShortcutKeys } from '../rex/shortcuts';
@@ -61,6 +66,13 @@ function describeHostRuntime(rt: RexHostRuntime): { label: string; description: 
   };
 }
 
+function ThemeIcon({ theme, size }: { theme: ThemeName; size: number }) {
+  const next = nextTheme(theme);
+  if (next === 'light') return <Sun size={size} strokeWidth={1.7} />;
+  if (next === 'black') return <Flame size={size} strokeWidth={1.7} />;
+  return <Moon size={size} strokeWidth={1.7} />;
+}
+
 export interface ActiveTarget {
   hostId: string;
   sessionId: string;
@@ -72,7 +84,8 @@ interface SidebarProps {
   runtimes: RexHostRuntime[];
   active: ActiveTarget | null;
   attentionOnly: boolean;
-  theme: 'dark' | 'light';
+  theme: ThemeName;
+  batteries?: Record<string, HostBattery>;
   localEchoMode: LocalEchoMode;
   tailscaleDevices: TailscaleDevice[];
   tailnet?: string;
@@ -92,6 +105,8 @@ interface SidebarProps {
   onToggleTheme: () => void;
   onCycleLocalEcho: () => void;
   onOpenHosts: () => void;
+  onOpenLimits?: () => void;
+  limitsOpen?: boolean;
   onOpenClipboard?: () => void;
   onTogglePreview?: () => void;
   previewOpen?: boolean;
@@ -104,6 +119,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   active,
   attentionOnly,
   theme,
+  batteries,
   localEchoMode,
   tailscaleDevices,
   tailnet,
@@ -123,6 +139,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleTheme,
   onCycleLocalEcho,
   onOpenHosts,
+  onOpenLimits,
+  limitsOpen = false,
   onOpenClipboard,
   onTogglePreview,
   previewOpen = false,
@@ -140,7 +158,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }
     : {};
   const [tailscaleExpanded, setTailscaleExpanded] = useState(true);
+  const [collapsedHosts, setCollapsedHosts] = useState<Record<string, boolean>>({});
+  const [collapsedSessions, setCollapsedSessions] = useState<Record<string, boolean>>({});
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+
+  const toggleHostCollapsed = (hostId: string) => {
+    setCollapsedHosts((prev) => ({ ...prev, [hostId]: !prev[hostId] }));
+  };
+
+  const toggleSessionCollapsed = (sessionKey: string) => {
+    setCollapsedSessions((prev) => ({ ...prev, [sessionKey]: !prev[sessionKey] }));
+  };
   const confirmTimerRef = useRef<number | null>(null);
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -318,399 +346,478 @@ export const Sidebar: React.FC<SidebarProps> = ({
           const isOnline = rt.state === 'connected';
           const isTailscaleHost = rt.host.source === 'tailscale' || Boolean(rt.host.tailscale?.ip);
           const hostTip = describeHostRuntime(rt);
+          const battery = batteries?.[rt.host.id];
+          const hostCollapsed = Boolean(collapsedHosts[rt.host.id]);
+          const hostHasActive = active?.hostId === rt.host.id;
+          const totalWindows = rt.sessions.reduce(
+            (sum, s) => sum + (rt.views[s.session_id]?.windows?.length || 0),
+            0,
+          );
+          const hasSubmeta =
+            isTailscaleHost || (rt.rttMs !== undefined && isOnline) || Boolean(battery) || hostCollapsed;
+
           return (
-            <div key={rt.host.id} className="rex-host-group">
-              <div className="rex-host-header">
-                <Tooltip label={hostTip.label} description={hostTip.description} side="right">
-                  <div className="rex-host-title">
-                    <HostIcon icon={rt.host.icon} size={13} />
-                    <span className="rex-host-name">{rt.host.label}</span>
-                    <span className={`rex-status-dot ${rt.state}`} />
-                    {isTailscaleHost && <span className="rex-ts-badge">TS</span>}
-                    {rt.rttMs !== undefined && isOnline && (
-                      <span className="rex-rtt-badge">{rt.rttMs}ms</span>
-                    )}
-                  </div>
-                </Tooltip>
-                <div className="rex-host-actions">
-                  {!isOnline && (
-                    <Tooltip
-                      label="Reconnect Server"
-                      description={`Retry connection to ${rt.host.label}`}
-                      side="top"
-                    >
-                      <button
-                        type="button"
-                        className="rex-icon-btn"
-                        style={{ width: 22, height: 22 }}
-                        aria-label={`Reconnect ${rt.host.label}`}
-                        onClick={() => onReconnectHost(rt.host.id)}
-                      >
-                        <RefreshCw size={12} strokeWidth={1.8} />
-                      </button>
+            <section
+              key={rt.host.id}
+              className={`rex-host-group ${hostHasActive ? 'has-active' : ''} ${hostCollapsed ? 'is-collapsed' : ''}`}
+            >
+              <div
+                className="rex-host-header"
+                role="button"
+                tabIndex={0}
+                aria-expanded={!hostCollapsed}
+                onClick={() => toggleHostCollapsed(rt.host.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    toggleHostCollapsed(rt.host.id);
+                  }
+                }}
+              >
+                <div className="rex-host-header-main">
+                  <div className="rex-host-row-top">
+                    <Tooltip label={hostTip.label} description={hostTip.description} side="right">
+                      <div className="rex-host-title">
+                        <span className="rex-host-chevron" aria-hidden="true">
+                          {hostCollapsed ? (
+                            <ChevronRight size={12} strokeWidth={2} />
+                          ) : (
+                            <ChevronDown size={12} strokeWidth={2} />
+                          )}
+                        </span>
+                        <span className="rex-host-icon">
+                          <HostIcon icon={battery ? 'laptop' : rt.host.icon} size={13} />
+                        </span>
+                        <span className="rex-host-name">{rt.host.label}</span>
+                        <span className={`rex-status-dot ${rt.state}`} />
+                      </div>
                     </Tooltip>
-                  )}
-                  <Tooltip
-                    label="New Session"
-                    description={`Start a new terminal session on ${rt.host.label}`}
-                    side="top"
-                  >
-                    <button
-                      type="button"
-                      className="rex-icon-btn"
-                      style={{ width: 22, height: 22 }}
-                      aria-label={`New session on ${rt.host.label}`}
-                      onClick={() => onCreateSession(rt.host.id)}
-                    >
-                      <Plus size={13} strokeWidth={1.8} />
-                    </button>
-                  </Tooltip>
-                </div>
-              </div>
-
-              {!isOnline && rt.sessions.length === 0 && (
-                <div className="rex-sidebar-empty">
-                  <span>{rt.state === 'connecting' ? 'Connecting…' : 'Offline'}</span>
-                  {rt.state !== 'connecting' && (
-                    <button
-                      type="button"
-                      className="rex-inline-link"
-                      onClick={() => onReconnectHost(rt.host.id)}
-                    >
-                      Retry
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {isOnline && rt.sessions.length === 0 && (
-                <div className="rex-sidebar-empty">
-                  <span>No sessions</span>
-                  <button
-                    type="button"
-                    className="rex-inline-link"
-                    onClick={() => onCreateSession(rt.host.id)}
-                  >
-                    + New
-                  </button>
-                </div>
-              )}
-
-              <AnimatePresence initial={false}>
-              {rt.sessions.map((sess) => {
-                const view = rt.views[sess.session_id];
-                const windows = view?.windows || [];
-                const visibleWindows = attentionOnly
-                  ? windows.filter((w) => {
-                      const blocks = collectWindowBlocks(w);
-                      return blocks.some((b) => {
-                        const m = rt.blockMeta[b.block_id];
-                        return m?.needsAttention || m?.status === 'blocked' || m?.status === 'waiting';
-                      });
-                    })
-                  : windows;
-
-                if (attentionOnly && visibleWindows.length === 0) return null;
-
-                const sessionKey = `${rt.host.id}:${sess.session_id}`;
-                const isConfirmingDelete = confirmDeleteKey === sessionKey;
-                const isRenaming = renamingKey === sessionKey;
-                const sessionLabel = sess.label || 'session';
-
-                return (
-                  <motion.div key={sess.session_id} className="rex-session-block" {...listMotion}>
-                    <div className="rex-session-header">
-                      {isRenaming ? (
-                        <input
-                          type="text"
-                          className="rex-session-rename-input"
-                          value={renameDraft}
-                          autoFocus
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onBlur={() => commitRename(rt.host.id, sess.session_id, sessionLabel)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              commitRename(rt.host.id, sess.session_id, sessionLabel);
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              setRenamingKey(null);
-                            }
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                        />
-                      ) : (
+                    <div className="rex-host-actions" onClick={(e) => e.stopPropagation()}>
+                      {!isOnline && (
                         <Tooltip
-                          label={`Session: ${sessionLabel}`}
-                          description={[
-                            `${windows.length} ${windows.length === 1 ? 'window' : 'windows'} on ${rt.host.label}`,
-                            onRenameSession ? 'Double-click to rename' : undefined,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}
-                          side="right"
-                        >
-                          <span
-                            className="rex-session-label"
-                            onDoubleClick={(e) => {
-                              if (!onRenameSession) return;
-                              e.stopPropagation();
-                              clearConfirmDelete();
-                              setRenameDraft(sessionLabel);
-                              setRenamingKey(sessionKey);
-                            }}
-                          >
-                            {sessionLabel}
-                          </span>
-                        </Tooltip>
-                      )}
-                      <div className={`rex-session-actions ${isConfirmingDelete ? 'confirming' : ''}`}>
-                        {isConfirmingDelete ? (
-                          <Tooltip
-                            label="Confirm Delete Session"
-                            description={`Close all windows in "${sessionLabel}"`}
-                            side="top"
-                          >
-                            <button
-                              type="button"
-                              className="rex-delete-confirm-pill"
-                              aria-label={`Confirm delete session ${sessionLabel}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                clearConfirmDelete();
-                                onDestroySession(rt.host.id, sess.session_id);
-                              }}
-                            >
-                              Delete?
-                            </button>
-                          </Tooltip>
-                        ) : (
-                          <Tooltip
-                            label="Delete Session"
-                            description={`Destroy "${sessionLabel}" on ${rt.host.label}`}
-                            side="top"
-                          >
-                            <button
-                              type="button"
-                              className="rex-icon-btn rex-icon-btn-danger"
-                              style={{ width: 20, height: 20 }}
-                              aria-label={`Delete session ${sessionLabel}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                armConfirmDelete(sessionKey);
-                              }}
-                            >
-                              <Trash2 size={11} strokeWidth={1.8} />
-                            </button>
-                          </Tooltip>
-                        )}
-                        <Tooltip
-                          label="New Tab"
-                          description={`Open a new window in "${sessionLabel}"`}
+                          label="Reconnect Server"
+                          description={`Retry connection to ${rt.host.label}`}
                           side="top"
                         >
                           <button
                             type="button"
                             className="rex-icon-btn"
-                            style={{ width: 20, height: 20 }}
-                            aria-label={`New tab in ${sessionLabel}`}
-                            onClick={() => onCreateWindow(rt.host.id, sess.session_id)}
+                            style={{ width: 22, height: 22 }}
+                            aria-label={`Reconnect ${rt.host.label}`}
+                            onClick={() => onReconnectHost(rt.host.id)}
                           >
-                            <Plus size={12} strokeWidth={1.8} />
+                            <RefreshCw size={12} strokeWidth={1.8} />
                           </button>
                         </Tooltip>
-                      </div>
-                    </div>
-
-                    <AnimatePresence initial={false}>
-                    {visibleWindows.map((win) => {
-                      const blocks = collectWindowBlocks(win);
-                      const primaryBlock =
-                        blocks.find((b) => b.block_id === win.focused_block_id) || blocks[0];
-                      const meta = primaryBlock ? rt.blockMeta[primaryBlock.block_id] : undefined;
-                      const title = resolveWindowTitle(win, primaryBlock, meta);
-                      const winKey = `${rt.host.id}:${sess.session_id}:${win.window_id}`;
-                      const isRenamingWin = renamingWinKey === winKey;
-                      const pwd = shortenPath(meta?.pwd);
-                      const visual = resolveBlockVisual(title, meta?.processName);
-                      const hasDot = Boolean(
-                        meta?.needsAttention || meta?.status === 'blocked' || meta?.status === 'waiting',
-                      );
-                      const isWorking = blocks.some(
-                        (b) => rt.blockMeta[b.block_id]?.status === 'working',
-                      );
-                      const badgeBlocks = blocks.slice(0, 3);
-                      const isActive =
-                        active?.hostId === rt.host.id &&
-                        active?.sessionId === sess.session_id &&
-                        active?.windowId === win.window_id;
-                      const winDesc = [
-                        meta?.pwd,
-                        blocks.length > 1 ? `${blocks.length} split panes` : undefined,
-                        isWorking ? 'Agent working' : hasDot ? 'Waiting for input' : undefined,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ');
-
-                      return (
-                        <Tooltip
-                          key={win.window_id}
-                          label={title}
-                          description={winDesc || `${rt.host.label} · ${sessionLabel}`}
-                          side="right"
+                      )}
+                      <Tooltip
+                        label="New Session"
+                        description={`Start a new terminal session on ${rt.host.label}`}
+                        side="top"
+                      >
+                        <button
+                          type="button"
+                          className="rex-icon-btn"
+                          style={{ width: 22, height: 22 }}
+                          aria-label={`New session on ${rt.host.label}`}
+                          onClick={() => onCreateSession(rt.host.id)}
                         >
-                          <motion.div
-                            {...listMotion}
-                            className={`rex-window-item ${isActive ? 'active' : ''}`}
-                            role="button"
-                            tabIndex={0}
-                            onClick={() => onSelectWindow(rt.host.id, sess.session_id, win.window_id)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                onSelectWindow(rt.host.id, sess.session_id, win.window_id);
-                              }
-                            }}
-                          >
-                            {badgeBlocks.length > 1 ? (
-                              <span className="rex-stacked-badges">
-                                {badgeBlocks.map((b) => {
-                                  const bMeta = rt.blockMeta[b.block_id];
-                                  const bTitle =
-                                    bMeta?.statusMessage ||
-                                    bMeta?.title ||
-                                    b.label ||
-                                    bMeta?.processName;
-                                  const bVis = resolveBlockVisual(bTitle, bMeta?.processName);
-                                  const bHasDot = Boolean(
-                                    bMeta?.needsAttention ||
-                                      bMeta?.status === 'blocked' ||
-                                      bMeta?.status === 'waiting',
-                                  );
-                                  return (
-                                    <span
-                                      key={b.block_id}
-                                      className="rex-app-badge"
-                                      style={{ background: bVis.bg, color: bVis.fg }}
-                                    >
-                                      {bVis.glyph}
-                                      {bHasDot && <span className="rex-app-badge-dot" />}
-                                    </span>
-                                  );
-                                })}
-                              </span>
-                            ) : (
-                              <span
-                                className="rex-app-badge"
-                                style={{ background: visual.bg, color: visual.fg }}
-                              >
-                                {visual.glyph}
-                                {hasDot && <span className="rex-app-badge-dot" />}
-                              </span>
-                            )}
+                          <Plus size={13} strokeWidth={1.8} />
+                        </button>
+                      </Tooltip>
+                    </div>
+                  </div>
 
-                            <div className="rex-window-meta">
-                              {isRenamingWin ? (
-                                <input
-                                  type="text"
-                                  className="rex-session-rename-input"
-                                  value={renameWinDraft}
-                                  autoFocus
-                                  onChange={(e) => setRenameWinDraft(e.target.value)}
-                                  onBlur={() =>
-                                    commitWindowRename(rt.host.id, sess.session_id, win.window_id, title)
-                                  }
-                                  onClick={(e) => e.stopPropagation()}
-                                  onKeyDown={(e) => {
-                                    e.stopPropagation();
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      commitWindowRename(rt.host.id, sess.session_id, win.window_id, title);
-                                    } else if (e.key === 'Escape') {
-                                      e.preventDefault();
-                                      setRenamingWinKey(null);
-                                    }
-                                  }}
-                                />
-                              ) : (
+                  {hasSubmeta && (
+                    <div className="rex-host-submeta">
+                      <div className="rex-host-submeta-left">
+                        {isTailscaleHost && <span className="rex-ts-badge rex-ts-badge-compact">TS</span>}
+                        {rt.rttMs !== undefined && isOnline && (
+                          <span className="rex-rtt-badge">{rt.rttMs}ms</span>
+                        )}
+                        {battery && <BatteryBadge battery={battery} size={11} />}
+                      </div>
+                      {hostCollapsed && rt.sessions.length > 0 && (
+                        <span className="rex-host-collapsed-count">
+                          {rt.sessions.length}s · {totalWindows}t
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {!hostCollapsed && (
+                <div className="rex-host-body">
+                  {!isOnline && rt.sessions.length === 0 && (
+                    <div className="rex-sidebar-empty">
+                      <span>{rt.state === 'connecting' ? 'Connecting…' : 'Offline'}</span>
+                      {rt.state !== 'connecting' && (
+                        <button
+                          type="button"
+                          className="rex-inline-link"
+                          onClick={() => onReconnectHost(rt.host.id)}
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {isOnline && rt.sessions.length === 0 && (
+                    <div className="rex-sidebar-empty">
+                      <span>No sessions</span>
+                      <button
+                        type="button"
+                        className="rex-inline-link"
+                        onClick={() => onCreateSession(rt.host.id)}
+                      >
+                        + New
+                      </button>
+                    </div>
+                  )}
+
+                  <AnimatePresence initial={false}>
+                  {rt.sessions.map((sess) => {
+                    const view = rt.views[sess.session_id];
+                    const windows = view?.windows || [];
+                    const visibleWindows = attentionOnly
+                      ? windows.filter((w) => {
+                          const blocks = collectWindowBlocks(w);
+                          return blocks.some((b) => {
+                            const m = rt.blockMeta[b.block_id];
+                            return m?.needsAttention || m?.status === 'blocked' || m?.status === 'waiting';
+                          });
+                        })
+                      : windows;
+
+                    if (attentionOnly && visibleWindows.length === 0) return null;
+
+                    const sessionKey = `${rt.host.id}:${sess.session_id}`;
+                    const isConfirmingDelete = confirmDeleteKey === sessionKey;
+                    const isRenaming = renamingKey === sessionKey;
+                    const isSessionCollapsed = Boolean(collapsedSessions[sessionKey]);
+                    const sessionHasActive =
+                      active?.hostId === rt.host.id && active?.sessionId === sess.session_id;
+                    const sessionLabel = sess.label || 'session';
+
+                    return (
+                      <motion.div
+                        key={sess.session_id}
+                        className={`rex-session-block ${sessionHasActive ? 'has-active' : ''}`}
+                        {...listMotion}
+                      >
+                        <div className="rex-session-header">
+                          {isRenaming ? (
+                            <input
+                              type="text"
+                              className="rex-session-rename-input"
+                              value={renameDraft}
+                              autoFocus
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onBlur={() => commitRename(rt.host.id, sess.session_id, sessionLabel)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  commitRename(rt.host.id, sess.session_id, sessionLabel);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setRenamingKey(null);
+                                }
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              className="rex-session-toggle"
+                              aria-expanded={!isSessionCollapsed}
+                              onClick={() => toggleSessionCollapsed(sessionKey)}
+                            >
+                              <span className="rex-session-chevron" aria-hidden="true">
+                                {isSessionCollapsed ? (
+                                  <ChevronRight size={11} strokeWidth={2} />
+                                ) : (
+                                  <ChevronDown size={11} strokeWidth={2} />
+                                )}
+                              </span>
+                              <Layers size={11} strokeWidth={1.8} className="rex-session-icon" />
+                              <Tooltip
+                                label={`Session: ${sessionLabel}`}
+                                description={[
+                                  `${windows.length} ${windows.length === 1 ? 'window' : 'windows'} on ${rt.host.label}`,
+                                  onRenameSession ? 'Double-click to rename' : undefined,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                                side="right"
+                              >
                                 <span
-                                  className="rex-window-title"
+                                  className="rex-session-label"
                                   onDoubleClick={(e) => {
-                                    if (!onRenameWindow) return;
+                                    if (!onRenameSession) return;
                                     e.stopPropagation();
-                                    setRenameWinDraft(title);
-                                    setRenamingWinKey(winKey);
+                                    clearConfirmDelete();
+                                    setRenameDraft(sessionLabel);
+                                    setRenamingKey(sessionKey);
                                   }}
                                 >
-                                  {title}
+                                  {sessionLabel}
                                 </span>
+                              </Tooltip>
+                              {visibleWindows.length > 0 && (
+                                <span className="rex-session-count">{visibleWindows.length}</span>
                               )}
-                              {pwd && !isRenamingWin && <span className="rex-window-path">{pwd}</span>}
-                            </div>
-
-                            <div className="rex-window-item-end">
-                              {isWorking && (
-                                <Tooltip label="Agent Working" description="Process is actively running" side="top">
-                                  <span className="rex-working-dots" aria-label="Working">
-                                    <span />
-                                    <span />
-                                    <span />
-                                  </span>
-                                </Tooltip>
-                              )}
-                              {blocks.length > 1 && !isWorking && (
-                                <span style={{ fontSize: 10.5, color: 'var(--rex-txt-3)', marginRight: 2 }}>
-                                  {blocks.length}
-                                </span>
-                              )}
+                            </button>
+                          )}
+                          <div className={`rex-session-actions ${isConfirmingDelete ? 'confirming' : ''}`}>
+                            {isConfirmingDelete ? (
                               <Tooltip
-                                label="Close Window"
-                                shortcut={
-                                  isActive
-                                    ? getShortcutKeys(blocks.length > 1 ? 'closeWindow' : 'closePane')
-                                    : undefined
-                                }
+                                label="Confirm Delete Session"
+                                description={`Close all windows in "${sessionLabel}"`}
                                 side="top"
                               >
                                 <button
                                   type="button"
-                                  className="rex-window-close"
-                                  aria-label={`Close ${title}`}
+                                  className="rex-delete-confirm-pill"
+                                  aria-label={`Confirm delete session ${sessionLabel}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    onCloseWindow(rt.host.id, sess.session_id, win.window_id);
+                                    clearConfirmDelete();
+                                    onDestroySession(rt.host.id, sess.session_id);
                                   }}
                                 >
-                                  <X size={12} strokeWidth={1.8} />
+                                  Delete?
                                 </button>
                               </Tooltip>
-                            </div>
-                          </motion.div>
-                        </Tooltip>
-                      );
-                    })}
-                    </AnimatePresence>
-                  </motion.div>
-                );
-              })}
-              </AnimatePresence>
-            </div>
+                            ) : (
+                              <Tooltip
+                                label="Delete Session"
+                                description={`Destroy "${sessionLabel}" on ${rt.host.label}`}
+                                side="top"
+                              >
+                                <button
+                                  type="button"
+                                  className="rex-icon-btn rex-icon-btn-danger"
+                                  style={{ width: 20, height: 20 }}
+                                  aria-label={`Delete session ${sessionLabel}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    armConfirmDelete(sessionKey);
+                                  }}
+                                >
+                                  <Trash2 size={11} strokeWidth={1.8} />
+                                </button>
+                              </Tooltip>
+                            )}
+                            <Tooltip
+                              label="New Tab"
+                              description={`Open a new window in "${sessionLabel}"`}
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                className="rex-icon-btn"
+                                style={{ width: 20, height: 20 }}
+                                aria-label={`New tab in ${sessionLabel}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onCreateWindow(rt.host.id, sess.session_id);
+                                }}
+                              >
+                                <Plus size={12} strokeWidth={1.8} />
+                              </button>
+                            </Tooltip>
+                          </div>
+                        </div>
+
+                        {!isSessionCollapsed && visibleWindows.length > 0 && (
+                          <div className="rex-session-windows">
+                            <AnimatePresence initial={false}>
+                            {visibleWindows.map((win) => {
+                              const blocks = collectWindowBlocks(win);
+                              const primaryBlock =
+                                blocks.find((b) => b.block_id === win.focused_block_id) || blocks[0];
+                              const meta = primaryBlock ? rt.blockMeta[primaryBlock.block_id] : undefined;
+                              const title = resolveWindowTitle(win, primaryBlock, meta);
+                              const winKey = `${rt.host.id}:${sess.session_id}:${win.window_id}`;
+                              const isRenamingWin = renamingWinKey === winKey;
+                              const pwd = shortenPath(meta?.pwd);
+                              const visual = resolveBlockVisual(title, meta?.processName);
+                              const hasDot = Boolean(
+                                meta?.needsAttention || meta?.status === 'blocked' || meta?.status === 'waiting',
+                              );
+                              const isWorking = blocks.some(
+                                (b) => rt.blockMeta[b.block_id]?.status === 'working',
+                              );
+                              const badgeBlocks = blocks.slice(0, 3);
+                              const isActive =
+                                active?.hostId === rt.host.id &&
+                                active?.sessionId === sess.session_id &&
+                                active?.windowId === win.window_id;
+                              const winDesc = [
+                                meta?.pwd,
+                                blocks.length > 1 ? `${blocks.length} split panes` : undefined,
+                                isWorking ? 'Agent working' : hasDot ? 'Waiting for input' : undefined,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ');
+
+                              return (
+                                <Tooltip
+                                  key={win.window_id}
+                                  label={title}
+                                  description={winDesc || `${rt.host.label} · ${sessionLabel}`}
+                                  side="right"
+                                >
+                                  <motion.div
+                                    {...listMotion}
+                                    className={`rex-window-item ${isActive ? 'active' : ''}`}
+                                    role="button"
+                                    tabIndex={0}
+                                    onClick={() => onSelectWindow(rt.host.id, sess.session_id, win.window_id)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        onSelectWindow(rt.host.id, sess.session_id, win.window_id);
+                                      }
+                                    }}
+                                  >
+                                    {badgeBlocks.length > 1 ? (
+                                      <span className="rex-stacked-badges">
+                                        {badgeBlocks.map((b) => {
+                                          const bMeta = rt.blockMeta[b.block_id];
+                                          const bTitle =
+                                            bMeta?.statusMessage ||
+                                            bMeta?.title ||
+                                            b.label ||
+                                            bMeta?.processName;
+                                          const bVis = resolveBlockVisual(bTitle, bMeta?.processName);
+                                          const bHasDot = Boolean(
+                                            bMeta?.needsAttention ||
+                                              bMeta?.status === 'blocked' ||
+                                              bMeta?.status === 'waiting',
+                                          );
+                                          return (
+                                            <span
+                                              key={b.block_id}
+                                              className="rex-app-badge"
+                                              style={{ background: bVis.bg, color: bVis.fg }}
+                                            >
+                                              {bVis.glyph}
+                                              {bHasDot && <span className="rex-app-badge-dot" />}
+                                            </span>
+                                          );
+                                        })}
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className="rex-app-badge"
+                                        style={{ background: visual.bg, color: visual.fg }}
+                                      >
+                                        {visual.glyph}
+                                        {hasDot && <span className="rex-app-badge-dot" />}
+                                      </span>
+                                    )}
+
+                                    <div className="rex-window-meta">
+                                      {isRenamingWin ? (
+                                        <input
+                                          type="text"
+                                          className="rex-session-rename-input"
+                                          value={renameWinDraft}
+                                          autoFocus
+                                          onChange={(e) => setRenameWinDraft(e.target.value)}
+                                          onBlur={() =>
+                                            commitWindowRename(rt.host.id, sess.session_id, win.window_id, title)
+                                          }
+                                          onClick={(e) => e.stopPropagation()}
+                                          onKeyDown={(e) => {
+                                            e.stopPropagation();
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              commitWindowRename(rt.host.id, sess.session_id, win.window_id, title);
+                                            } else if (e.key === 'Escape') {
+                                              e.preventDefault();
+                                              setRenamingWinKey(null);
+                                            }
+                                          }}
+                                        />
+                                      ) : (
+                                        <span
+                                          className="rex-window-title"
+                                          onDoubleClick={(e) => {
+                                            if (!onRenameWindow) return;
+                                            e.stopPropagation();
+                                            setRenameWinDraft(title);
+                                            setRenamingWinKey(winKey);
+                                          }}
+                                        >
+                                          {title}
+                                        </span>
+                                      )}
+                                      {pwd && !isRenamingWin && <span className="rex-window-path">{pwd}</span>}
+                                    </div>
+
+                                    <div className="rex-window-item-end">
+                                      {isWorking && (
+                                        <Tooltip label="Agent Working" description="Process is actively running" side="top">
+                                          <span className="rex-working-dots" aria-label="Working">
+                                            <span />
+                                            <span />
+                                            <span />
+                                          </span>
+                                        </Tooltip>
+                                      )}
+                                      {blocks.length > 1 && !isWorking && (
+                                        <span style={{ fontSize: 10.5, color: 'var(--rex-txt-3)', marginRight: 2 }}>
+                                          {blocks.length}
+                                        </span>
+                                      )}
+                                      <Tooltip
+                                        label="Close Window"
+                                        shortcut={
+                                          isActive
+                                            ? getShortcutKeys(blocks.length > 1 ? 'closeWindow' : 'closePane')
+                                            : undefined
+                                        }
+                                        side="top"
+                                      >
+                                        <button
+                                          type="button"
+                                          className="rex-window-close"
+                                          aria-label={`Close ${title}`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onCloseWindow(rt.host.id, sess.session_id, win.window_id);
+                                          }}
+                                        >
+                                          <X size={12} strokeWidth={1.8} />
+                                        </button>
+                                      </Tooltip>
+                                    </div>
+                                  </motion.div>
+                                </Tooltip>
+                              );
+                            })}
+                            </AnimatePresence>
+                          </div>
+                        )}
+                      </motion.div>
+                    );
+                  })}
+                  </AnimatePresence>
+                </div>
+              )}
+            </section>
           );
         })}
 
         {/* Compact collapsible Tailscale Peers section */}
         {(otherTailscalePeers.length > 0 || Boolean(tailnet)) && (
-          <div
-            className="rex-host-group"
-            style={{
-              marginTop: 8,
-              paddingTop: 8,
-              borderTop: '1px solid var(--rex-border)',
-            }}
-          >
+          <div className="rex-tailscale-section">
             <div
-              className="rex-host-header"
-              style={{ cursor: 'pointer' }}
+              className="rex-tailscale-header"
               onClick={() => setTailscaleExpanded((v) => !v)}
             >
               <Tooltip
@@ -850,8 +957,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="rex-sidebar-footer">
         <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
           <Tooltip
-            label={`Appearance: ${theme === 'dark' ? 'Dark' : 'Light'}`}
-            description={`Click to switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            label={`Appearance: ${THEME_LABELS[theme]}`}
+            description={`Click to switch to ${THEME_LABELS[nextTheme(theme)]}`}
             side="top"
           >
             <button
@@ -860,7 +967,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               aria-label={`Theme: ${theme}`}
               onClick={onToggleTheme}
             >
-              {theme === 'dark' ? <Sun size={14} strokeWidth={1.7} /> : <Moon size={14} strokeWidth={1.7} />}
+              <ThemeIcon theme={theme} size={14} />
             </button>
           </Tooltip>
           <Tooltip
@@ -893,6 +1000,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </Tooltip>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+          {onOpenLimits && (
+            <Tooltip
+              label="Provider Limits"
+              description="Per-machine Claude Code & Codex quota headroom"
+              side="top"
+            >
+              <button
+                type="button"
+                className={`rex-icon-btn ${limitsOpen ? 'active' : ''}`}
+                aria-label="Provider Limits"
+                onClick={onOpenLimits}
+              >
+                <Gauge size={14} strokeWidth={1.7} />
+              </button>
+            </Tooltip>
+          )}
           {onOpenClipboard && (
             <Tooltip
               label="Clipboard History"

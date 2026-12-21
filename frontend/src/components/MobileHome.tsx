@@ -3,6 +3,8 @@ import {
   ChevronDown,
   ChevronRight,
   Eye,
+  Flame,
+  Gauge,
   Moon,
   Plus,
   RefreshCw,
@@ -12,14 +14,17 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
-import type { RexHostRuntime, TailscaleDevice } from '../rex/types';
+import type { HostBattery, RexHostRuntime, TailscaleDevice } from '../rex/types';
+import { THEME_LABELS, nextTheme, type ThemeName } from '../rex/themes';
+import { BatteryBadge } from './BatteryBadge';
 import { HostIcon, resolveBlockVisual, shortenPath } from '../rex/appIcons';
 import { collectWindowBlocks } from './SplitLayout';
 
 interface MobileHomeProps {
   runtimes: RexHostRuntime[];
   attentionOnly: boolean;
-  theme: 'dark' | 'light';
+  theme: ThemeName;
+  batteries?: Record<string, HostBattery>;
   tailscaleDevices: TailscaleDevice[];
   tailnet?: string;
   refreshingTailscale?: boolean;
@@ -33,6 +38,7 @@ interface MobileHomeProps {
   onToggleTheme: () => void;
   onToggleAttentionOnly: () => void;
   onOpenPalette: () => void;
+  onOpenLimits?: () => void;
   onOpenHosts: () => void;
 }
 
@@ -40,6 +46,7 @@ export const MobileHome: React.FC<MobileHomeProps> = ({
   runtimes,
   attentionOnly,
   theme,
+  batteries,
   tailscaleDevices,
   tailnet,
   refreshingTailscale = false,
@@ -53,6 +60,7 @@ export const MobileHome: React.FC<MobileHomeProps> = ({
   onToggleTheme,
   onToggleAttentionOnly,
   onOpenPalette,
+  onOpenLimits,
   onOpenHosts,
 }) => {
   const [collapsedSessions, setCollapsedSessions] = useState<Record<string, boolean>>({});
@@ -130,15 +138,17 @@ export const MobileHome: React.FC<MobileHomeProps> = ({
         {runtimes.map((rt) => {
           const isOnline = rt.state === 'connected';
           const isTailscaleHost = rt.host.source === 'tailscale' || Boolean(rt.host.tailscale?.ip);
+          const battery = batteries?.[rt.host.id];
 
           return (
             <section key={rt.host.id} className="rex-mobile-host-section">
               <div className="rex-mobile-host-bar">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
                   <div className="rex-mobile-host-name">
-                    <HostIcon icon={rt.host.icon} size={15} />
+                    <HostIcon icon={battery ? 'laptop' : rt.host.icon} size={15} />
                     <span>{rt.host.label}</span>
                     <span className={`rex-status-dot ${rt.state}`} title={rt.error || rt.state} />
+                    {battery && <BatteryBadge battery={battery} size={13} />}
                     {isTailscaleHost && (
                       <span className="rex-ts-badge" title="Tailscale auto-discovered">
                         TS
@@ -583,12 +593,14 @@ export const MobileHome: React.FC<MobileHomeProps> = ({
           <button
             type="button"
             aria-label="Toggle Theme"
-            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            title={`Switch to ${THEME_LABELS[nextTheme(theme)]} theme`}
             onClick={onToggleTheme}
             style={{ display: 'inline-flex', alignItems: 'center', color: 'inherit' }}
           >
-            {theme === 'dark' ? (
+            {nextTheme(theme) === 'light' ? (
               <Sun size={18} strokeWidth={1.8} />
+            ) : nextTheme(theme) === 'black' ? (
+              <Flame size={18} strokeWidth={1.8} />
             ) : (
               <Moon size={18} strokeWidth={1.8} />
             )}
@@ -615,6 +627,17 @@ export const MobileHome: React.FC<MobileHomeProps> = ({
             >
               <Search size={18} strokeWidth={1.8} />
             </button>
+            {onOpenLimits && (
+              <button
+                type="button"
+                aria-label="Provider Limits"
+                title="Provider Limits"
+                onClick={onOpenLimits}
+                style={{ display: 'inline-flex', alignItems: 'center', color: 'inherit' }}
+              >
+                <Gauge size={18} strokeWidth={1.8} />
+              </button>
+            )}
             <button
               type="button"
               aria-label="Manage Machines"

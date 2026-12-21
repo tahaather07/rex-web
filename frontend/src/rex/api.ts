@@ -1,4 +1,10 @@
-import type { ClipboardEntry, HostConfig, TailscaleDiscoveryResponse } from './types';
+import type {
+  ClipboardEntry,
+  HostBattery,
+  HostConfig,
+  HostLimitsReport,
+  TailscaleDiscoveryResponse,
+} from './types';
 
 export interface AuthStatus {
   /** 'tailscale': the gateway authenticates via Tailscale identity headers (no token, no login screen). */
@@ -161,6 +167,32 @@ export async function fetchHosts(
     timeoutMs: 15000,
   });
   return res.hosts || [];
+}
+
+/** Battery per host id; hosts without a battery (desktops) are left out. */
+export async function fetchBatteries(
+  gatewayUrl: string,
+  token: string,
+): Promise<Record<string, HostBattery>> {
+  const res = await gatewayFetch<{ batteries?: Record<string, HostBattery> }>(gatewayUrl, '/api/battery', {
+    token,
+    timeoutMs: 15000,
+  });
+  return res.batteries || {};
+}
+
+/** Provider usage limits per host id. */
+export async function fetchLimits(
+  gatewayUrl: string,
+  token: string,
+  refresh = false,
+): Promise<Record<string, HostLimitsReport>> {
+  const path = refresh ? '/api/limits?refresh=1' : '/api/limits';
+  const res = await gatewayFetch<{ limits?: Record<string, HostLimitsReport> }>(gatewayUrl, path, {
+    token,
+    timeoutMs: 20000,
+  });
+  return res.limits || {};
 }
 
 export async function fetchTailscaleDevices(

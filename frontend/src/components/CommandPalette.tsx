@@ -7,6 +7,8 @@ import {
   Columns2,
   Eraser,
   Maximize2,
+  Flame,
+  Gauge,
   Moon,
   PanelLeft,
   PictureInPicture2,
@@ -23,6 +25,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { RexHostRuntime } from '../rex/types';
+import { THEME_LABELS, nextTheme, type ThemeName } from '../rex/themes';
 import type { LocalEchoMode } from '../rex/localEcho';
 import { HostIcon, resolveBlockVisual, shortenPath } from '../rex/appIcons';
 import { resolveWindowTitle } from '../rex/controlClient';
@@ -35,7 +38,7 @@ interface CommandPaletteProps {
   open: boolean;
   runtimes: RexHostRuntime[];
   active?: ActiveTarget | null;
-  theme: 'dark' | 'light';
+  theme: ThemeName;
   localEchoMode: LocalEchoMode;
   onClose: () => void;
   onSelectWindow: (hostId: string, sessionId: string, windowId: string) => void;
@@ -56,6 +59,7 @@ interface CommandPaletteProps {
   onResetTerminal?: () => void;
   onTransferWindow?: (toSessionId: string) => void;
   onOpenPreview?: () => void;
+  onOpenLimits?: () => void;
   onOpenClipboard?: () => void;
   onToggleSidebar?: () => void;
   onToggleTheme: () => void;
@@ -128,6 +132,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onResetTerminal,
   onTransferWindow,
   onOpenPreview,
+  onOpenLimits,
   onOpenClipboard,
   onToggleSidebar,
   onToggleTheme,
@@ -291,6 +296,25 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           </span>
         ),
         run: onClosePane,
+      });
+    }
+
+    if (onOpenLimits) {
+      items.push({
+        id: 'action:provider-limits',
+        section: 'Actions',
+        title: 'Provider Limits',
+        subtitle: 'View Claude Code & Codex quotas across every machine',
+        searchText: 'limits usage quota claude codex headroom rate limit',
+        icon: (
+          <span
+            className="rex-app-badge"
+            style={{ background: 'rgba(255, 138, 31, 0.16)', color: 'var(--rex-accent)' }}
+          >
+            <Gauge size={13} strokeWidth={1.8} />
+          </span>
+        ),
+        run: onOpenLimits,
       });
     }
 
@@ -580,15 +604,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     items.push({
       id: 'action:toggle-theme',
       section: 'Actions',
-      title: theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
-      subtitle: `Current: ${theme}`,
-      searchText: 'toggle theme appearance dark light mode',
+      title: `Switch to ${THEME_LABELS[nextTheme(theme)]} Theme`,
+      subtitle: `Current: ${THEME_LABELS[theme]}`,
+      searchText: 'toggle theme appearance dark light black orange mode',
       icon: (
         <span
           className="rex-app-badge"
           style={{ background: 'var(--rex-pill-active)', color: 'var(--rex-txt-1)' }}
         >
-          {theme === 'dark' ? <Sun size={12} strokeWidth={1.9} /> : <Moon size={12} strokeWidth={1.9} />}
+          {nextTheme(theme) === 'light' ? (
+            <Sun size={12} strokeWidth={1.9} />
+          ) : nextTheme(theme) === 'black' ? (
+            <Flame size={12} strokeWidth={1.9} />
+          ) : (
+            <Moon size={12} strokeWidth={1.9} />
+          )}
         </span>
       ),
       run: onToggleTheme,
@@ -674,6 +704,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onResetTerminal,
     onTransferWindow,
     onOpenPreview,
+    onOpenLimits,
     onOpenClipboard,
     onToggleSidebar,
     onToggleTheme,

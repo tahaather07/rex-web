@@ -119,6 +119,7 @@ export interface RexControlCallbacks {
   onWelcome?: (welcome: RexWelcome) => void;
   onEvent?: (ev: RexEventEnvelope) => void;
   onRtt?: (rttMs: number) => void;
+  onDirectFailed?: () => void;
 }
 
 function normalizeView(view: SessionView): SessionView {
@@ -130,6 +131,14 @@ function normalizeView(view: SessionView): SessionView {
 
 export interface RexControlClientOptions {
   directEndpoint?: string;
+}
+
+function stripOsc8Hyperlinks(vt: string): string {
+  // ghostty-web@0.4.0's WASM hyperlink table throws `error.StringAllocOutOfMemory`
+  // on dense agent/TUI snapshots and corrupts style/cell pages on resize/resync.
+  // Stripping OSC 8 preserves all text, colors, scrollback, and modes; ghostty-web's
+  // own LinkDetector still detects URLs directly from cell text.
+  return vt.replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 }
 
 export class RexControlClient {
@@ -155,6 +164,7 @@ export class RexControlClient {
   private resolveReady: ((w: RexWelcome) => void) | null = null;
   private rejectReady: ((e: Error) => void) | null = null;
   private smoothedRttMs: number | null = null;
+  private hasWelcomed = false;
 
   constructor(
     hostId: string,
@@ -261,6 +271,7 @@ export class RexControlClient {
       const type = msg.type;
       if (type === 'welcome') {
         const welcome = msg as unknown as RexWelcome;
+        this.hasWelcomed = true;
         this.reconnectAttempt = 0;
         if (welcome.client?.reconnect_token) {
           this.reconnectToken = welcome.client.reconnect_token;
@@ -335,6 +346,11 @@ export class RexControlClient {
       }
 
       if (!this.closedByUser) {
+        if (this.directEndpoint && !this.hasWelcomed && this.callbacks.onDirectFailed) {
+          this.closedByUser = true;
+          this.callbacks.onDirectFailed();
+          return;
+        }
         this.setState('reconnecting', reason);
         this.scheduleReconnect();
       } else {
@@ -889,7 +905,6 @@ export class RexControlClient {
       extra_cursor: true,
       extra_style: true,
       extra_modes: true,
-      extra_palette: true,
       extra_scrolling_region: true,
       extra_keyboard: true,
       extra_kitty_keyboard: true,
@@ -906,7 +921,7 @@ export class RexControlClient {
 
     let full = res.content || '';
     if (res.id === undefined || res.eof === true) {
-      return full;
+      return stripOsc8Hyperlinks(full);
     }
 
     // Large agent sessions (truecolor diffs/boxes) exceed a single reply; read the
@@ -930,7 +945,7 @@ export class RexControlClient {
           offset += encoder.encode(part.data).length;
         }
         if (part.eof || !part.data) {
-          return full;
+          return stripOsc8Hyperlinks(full);
         }
       }
     } catch {
@@ -948,11 +963,11 @@ export class RexControlClient {
           area: { from: { tag: 'active', x: 0, y: 0 } },
         },
       );
-      if (live.content) return live.content;
+      if (live.content) return stripOsc8Hyperlinks(live.content);
     } catch {
       // return whatever partial content we already gathered
     }
-    return full;
+    return stripOsc8Hyperlinks(full);
   }
 
   async listPorts(sessionId: string, blockId: string): Promise<TerminalPort[]> {
